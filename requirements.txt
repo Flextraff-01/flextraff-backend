@@ -37,7 +37,7 @@ structlog==24.4.0
 python-dotenv==1.0.1
 
 # Date & Time utilities
-python-dateutil==2.9.0
+python-dateutil==4.0.0
 
 # Background tasks
 celery==5.4.0
