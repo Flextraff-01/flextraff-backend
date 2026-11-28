@@ -29,9 +29,11 @@ from app.api.two_factor_api import router as two_factor_router
 from app.api.user_api import router as user_router
 from app.api.admin_api import router as admin_router
 from app.api.control_api import router as controls_router
+from app.api.data_api import router as data_router
+from config import Settings, settings
 
 # Setup logging
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=getattr(logging, settings.LOG_LEVEL, logging.INFO))
 logger = logging.getLogger(__name__)
 
 # Initialize FastAPI app
@@ -46,20 +48,13 @@ app.include_router(two_factor_router)
 app.include_router(user_router)
 app.include_router(admin_router)
 app.include_router(controls_router)
+app.include_router(data_router)
 mqtt.init_app(app)
 
 # CORS middleware for frontend integration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "https://flextraff-admin-panel.vercel.app",
-        "https://flextraff-admin-panel-black.vercel.app",
-        # Add your Render URL here once deployed
-    ],
+    allow_origins=settings.CORS_ORIGINS,  # from ALLOWED_ORIGINS in .env
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -73,6 +68,7 @@ _traffic_calculator = None
 @app.on_event("startup")
 async def startup_event():
     """Initialize services on startup"""
+    Settings.validate()  # crash the deploy if config is unsafe
     global _db_service, _traffic_calculator
     logger.info("🚀 Starting FlexTraff ATCS API...")
 
@@ -554,4 +550,4 @@ async def websocket_logs_endpoint(websocket: WebSocket):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8001, reload=True)
+    uvicorn.run("main:app", host="0.0.0.0", port=settings.PORT, reload=settings.DEBUG)

@@ -20,6 +20,8 @@ from typing import Any, Dict, List
 
 from fastapi_mqtt import FastMQTT, MQTTConfig
 
+from config import settings
+
 from app.services.database_service import DatabaseService
 from app.services.traffic_calculator import TrafficCalculator
 
@@ -28,8 +30,10 @@ db_service = DatabaseService()
 
 # ── MQTT Configuration ────────────────────────────────────────────────────────
 mqtt_config = MQTTConfig(
-    host="broker.hivemq.com",
-    port=1883,
+    host=settings.MQTT_BROKER,
+    port=settings.MQTT_PORT,
+    username=settings.MQTT_USERNAME,
+    password=settings.MQTT_PASSWORD,
     keepalive=60,
     version=4,
 )
@@ -66,7 +70,7 @@ def _init_junction(junction_id: int):
 @mqtt.on_connect()
 def connect(client, flags, rc, properties):
     print("=" * 60)
-    print("✅ MQTT CONNECTED to broker.hivemq.com")
+    print(f"✅ MQTT CONNECTED to {settings.MQTT_BROKER}:{settings.MQTT_PORT}")
     print("=" * 60)
     # Subscribe to per-lane car count topics using wildcards
     # + matches one level: junction_1, lane_north, etc.

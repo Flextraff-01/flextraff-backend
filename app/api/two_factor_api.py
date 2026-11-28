@@ -5,6 +5,36 @@ from app.services.two_factor.qr_service import QRService
 from app.services.custom_auth_service import CustomAuthService
 from app.middleware.access_control import get_current_user
 
+import time
+from typing import Dict, List
+from fastapi import Request
+from pydantic import BaseModel, Field
+
+from app.middleware.auth_middleware import get_2fa_setup_user
+from app.services.token_service import TokenType, decode_token
+
+# Per-process limiter (fine for the current single-worker start.sh).
+# Move to Redis (already in requirements) before scaling out.
+_FAILED: Dict[str, List[float]] = {}
+MAX_ATTEMPTS, WINDOW_SECS = 5, 300
+
+def _check_rate_limit(key: str) -> None:
+    now = time.time()
+    recent = [t for t in _FAILED.get(key, []) if now - t < WINDOW_SECS]
+    _FAILED[key] = recent
+    if len(recent) >= MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
+
+def _record_failure(key: str) -> None:
+    _FAILED.setdefault(key, []).append(time.time())
+
+class OTPLoginRequest(BaseModel):
+    pre_2fa_token: str
+    code: str = Field(..., pattern=r"^\d{6}$")
+
+class EnableTOTPRequest(BaseModel):
+    code: str = Field(..., pattern=r"^\d{6}$")
+
 
 router = APIRouter(prefix="/auth/2fa", tags=["Two Factor"])
 
@@ -24,7 +54,7 @@ def get_auth_service() -> CustomAuthService:
 # =========================================================
 
 @router.post("/setup")
-async def setup_two_factor(current_user=Depends(get_current_user)):
+async def setup_two_factor(current_user=Depends(get_2fa_setup_user)):
     """
     Generate QR code for enabling 2FA
     """
@@ -68,95 +98,74 @@ async def setup_two_factor(current_user=Depends(get_current_user)):
 
 @router.post("/verify")
 async def verify_two_factor(
-    code: str,
-    current_user=Depends(get_current_user)
+    body: EnableTOTPRequest,
+    request: Request,
+    current_user=Depends(get_2fa_setup_user),
 ):
-    """
-    Verify OTP and enable 2FA
-    """
-
     user_id = current_user["id"]
+    rl_key = f"setup:{user_id}"
+    _check_rate_limit(rl_key)
 
     temp_secret = current_user.get("totp_temp_secret")
-
     if not temp_secret:
-        raise HTTPException(
-            status_code=400,
-            detail="2FA setup not initiated"
-        )
+        raise HTTPException(status_code=400, detail="2FA setup not initiated")
 
-    if not TOTPService.verify_code(temp_secret, code):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid OTP"
-        )
+    if not TOTPService.verify_code(temp_secret, body.code):
+        _record_failure(rl_key)
+        raise HTTPException(status_code=400, detail="Invalid OTP")
 
-    # Enable 2FA
     auth_service = get_auth_service()
     auth_service.supabase.table("users").update({
         "totp_secret": temp_secret,
         "totp_temp_secret": None,
-        "is_2fa_enabled": True
+        "is_2fa_enabled": True,
     }).eq("id", user_id).execute()
 
-    return {
-        "message": "Two-factor authentication enabled successfully"
-    }
-
+    session = await auth_service.create_session(
+        current_user,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
+    return {"message": "Two-factor authentication enabled successfully", **session}
 
 # =========================================================
 # LOGIN WITH OTP
 # =========================================================
 
 @router.post("/login")
-async def login_with_2fa(username: str, code: str):
-    """
-    Complete login using OTP
-    """
+async def login_with_2fa(body: OTPLoginRequest, request: Request):
+    """Step 2 of login. Requires the pre-2FA token issued after the password was verified."""
+    payload = decode_token(body.pre_2fa_token, TokenType.TWO_FA_VERIFY)
+    if not payload:
+        raise HTTPException(status_code=401, detail="Login session expired. Please sign in again.")
+
+    user_id = int(payload["sub"])
+    rl_key = f"login:{user_id}"
+    _check_rate_limit(rl_key)
 
     auth_service = get_auth_service()
     result = (
-        auth_service.supabase
-        .table("users")
-        .select("*")
-        .eq("username", username)
-        .eq("is_active", True)
-        .execute()
+        auth_service.supabase.table("users").select("*")
+        .eq("id", user_id).eq("is_active", True).execute()
     )
-
     if not result.data:
-        raise HTTPException(
-            status_code=401,
-            detail="User not found"
-        )
+        raise HTTPException(status_code=401, detail="Invalid login session")
 
     user = result.data[0]
-
-    if not user.get("is_2fa_enabled"):
-        raise HTTPException(
-            status_code=400,
-            detail="2FA not enabled for this user"
-        )
-
     secret = user.get("totp_secret")
+    if not user.get("is_2fa_enabled") or not secret:
+        raise HTTPException(status_code=400, detail="2FA not enabled for this user")
 
-    if not secret:
-        raise HTTPException(
-            status_code=400,
-            detail="2FA secret missing"
-        )
+    if not TOTPService.verify_code(secret, body.code):
+        _record_failure(rl_key)
+        raise HTTPException(status_code=401, detail="Invalid OTP")
 
-    if not TOTPService.verify_code(secret, code):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid OTP"
-        )
-
-    # Create session
-    auth_service = get_auth_service()
-    session = await auth_service.create_session(user)
-
-    return session
+    _FAILED.pop(rl_key, None)
+    return await auth_service.create_session(
+        user,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
 
 
 # =========================================================

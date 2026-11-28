@@ -5,6 +5,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.services.custom_auth_service import CustomAuthService
+from app.services.token_service import TokenType
 
 security = HTTPBearer()
 logger = logging.getLogger(__name__)
@@ -12,6 +13,14 @@ logger = logging.getLogger(__name__)
 # Lazy initialization of auth_service singleton
 _auth_service = None
 
+async def get_2fa_setup_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> dict:
+    """Accepts ONLY a 2fa_setup-scoped token."""
+    user = await get_auth_service().verify_token(credentials.credentials, TokenType.TWO_FA_SETUP)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired setup token")
+    return user
 
 def get_auth_service() -> CustomAuthService:
     """Get or initialize the auth service singleton"""
