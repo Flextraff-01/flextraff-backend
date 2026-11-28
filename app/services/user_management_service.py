@@ -48,7 +48,6 @@ class UserManagementService:
         self.pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
         # JWT Settings
-        self.secret_key = settings.JWT_SECRET_KEY
         self.algorithm = "HS256"
         self.access_token_expire_minutes = 30
         self.refresh_token_expire_days = 7
@@ -397,76 +396,57 @@ class UserManagementService:
     # AUTHENTICATION
     # =========================================================================
 
-    async def authenticate_user(self, username: str, password: str):
-        try:
-            print("\n=== LOGIN DEBUG START ===")
-            print("Entered Username:", username)
-            print("Entered Password:", password)
+    aasync def authenticate_user(self, username: str, password: str):
+    try:
+        result = (
+            self._get_supabase()
+            .table("users")
+            .select("*")
+            .eq("username", username)
+            .eq("is_active", True)
+            .execute()
+        )
 
-            result = (
-                self._get_supabase()
-                .table("users")
-                .select("*")
-                .eq("username", username)
-                .eq("is_active", True)
-                .execute()
-            )
-
-            print("DB RESULT:", result.data)
-
-            if not result.data:
-                print("❌ USER NOT FOUND")
-                return None
-
-            user = result.data[0]
-            print("Stored Hash:", user["password_hash"])
-
-            verify = self.verify_password(password, user["password_hash"])
-            print("Password Verify Result:", verify)
-
-            if not verify:
-                print("❌ PASSWORD MISMATCH")
-                return None
-
-            print("✅ LOGIN SUCCESS")
-
-            self._get_supabase().table("users").update(
-                {"last_login": datetime.utcnow().isoformat()}
-            ).eq("id", user["id"]).execute()
-
-            return user
-
-        except Exception as e:
-            print("❌ ERROR:", str(e))
+        if not result.data:
+            self.logger.warning("Login failed: unknown or inactive user")
             return None
+
+        user = result.data[0]
+
+        if not self.verify_password(password, user["password_hash"]):
+            self.logger.warning("Login failed: bad password user_id=%s", user["id"])
+            return None
+
+        self._get_supabase().table("users").update(
+            {"last_login": datetime.utcnow().isoformat()}
+        ).eq("id", user["id"]).execute()
+
+        self.logger.info("Password check OK user_id=%s", user["id"])
+        return user
+
+    except Exception:
+        # logger.exception prints the traceback, never the credentials
+        self.logger.exception("Authentication error")
+        return None
 
     # =========================================================================
     # JWT TOKEN CREATION
     # =========================================================================
 
     def create_access_token(self, user_data: Dict[str, Any]) -> str:
-        """Create JWT access token with user data and junction access"""
-        expire = datetime.utcnow() + timedelta(minutes=self.access_token_expire_minutes)
         junction_ids = self.get_user_junctions(user_data["id"])
-        payload = {
-            "sub":         str(user_data["id"]),
-            "username":    user_data["username"],
-            "role":        user_data["role"],
-            "junction_ids": junction_ids,
-            "exp":         expire,
-            "type":        "access",
-        }
-        return jwt.encode(payload, self.secret_key, algorithm=self.algorithm)
+        return create_token(
+            TokenType.ACCESS,
+            user_data["id"],
+            {
+                "username": user_data["username"],
+                "role": user_data["role"],
+                "junction_ids": junction_ids,
+            },
+        )
 
     def create_refresh_token(self, user_data: Dict[str, Any]) -> str:
-        """Create JWT refresh token"""
-        expire = datetime.utcnow() + timedelta(days=self.refresh_token_expire_days)
-        payload = {
-            "sub":  str(user_data["id"]),
-            "exp":  expire,
-            "type": "refresh",
-        }
-        return jwt.encode(payload, self.secret_key, algorithm=self.algorithm)
+        return create_token(TokenType.REFRESH, user_data["id"])
 
     # =========================================================================
     # SESSION MANAGEMENT
@@ -525,19 +505,16 @@ class UserManagementService:
     # TOKEN VERIFICATION
     # =========================================================================
 
-    async def verify_token(self, token: str) -> Optional[Dict[str, Any]]:
-        """Verify JWT token and return user data"""
+    async def verify_token(self, token: str, expected_type: str = TokenType.ACCESS):
+        payload = decode_token(token, expected_type)   # signature + exp + aud + type
+        if not payload:
+            return None
         try:
-            payload = jwt.decode(token, self.secret_key, algorithms=[self.algorithm])
-            user_id = payload.get("sub")
-            if not user_id:
-                return None
+            user_id = int(payload["sub"])
             result = (
-                self._get_supabase()
-                .table("users")
-                .select("*")
-                .eq("id", int(user_id))
-                .eq("is_active", True)
+                self._get_supabase()      # in CustomAuthService: self.supabase
+                .table("users").select("*")
+                .eq("id", user_id).eq("is_active", True)
                 .execute()
             )
             if not result.data:
@@ -545,10 +522,8 @@ class UserManagementService:
             user = result.data[0]
             user["token_data"] = payload
             return user
-        except JWTError:
-            return None
-        except Exception as e:
-            self.logger.error(f"Token verification error: {str(e)}")
+        except Exception:
+            self.logger.exception("Token verification error")
             return None
 
     # =========================================================================
@@ -558,8 +533,8 @@ class UserManagementService:
     async def refresh_access_token(self, refresh_token: str) -> Optional[Dict[str, Any]]:
         """Refresh access token using refresh token"""
         try:
-            payload = jwt.decode(refresh_token, self.secret_key, algorithms=[self.algorithm])
-            if payload.get("type") != "refresh":
+            payload = decode_token(refresh_token, TokenType.REFRESH)
+            if not payload:
                 return None
             user_id = payload.get("sub")
             session = (

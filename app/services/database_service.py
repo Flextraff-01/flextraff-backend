@@ -1,14 +1,12 @@
 import asyncio
 import logging
-import os
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from dotenv import load_dotenv
 from supabase import Client, create_client
 
-# Load environment variables
-load_dotenv()
+from config import settings
+
 
 
 class DatabaseService:
@@ -18,8 +16,8 @@ class DatabaseService:
     """
 
     def __init__(self):
-        self.supabase_url = os.getenv("SUPABASE_URL")
-        self.supabase_service_key = os.getenv("SUPABASE_SERVICE_KEY")
+        self.supabase_url = settings.SUPABASE_URL
+        self.supabase_service_key = settings.SUPABASE_SERVICE_KEY
         self.supabase = None
 
         self.logger = logging.getLogger("DatabaseService")

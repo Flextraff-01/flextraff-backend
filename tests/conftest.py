@@ -2,6 +2,8 @@
 Test configuration and fixtures for FlexTraff API tests
 """
 
+import os
+os.environ.setdefault("JWT_SECRET_KEY", "test-only-secret-" + "x" * 32)
 import asyncio
 from typing import AsyncGenerator, Generator
 from unittest.mock import AsyncMock, MagicMock

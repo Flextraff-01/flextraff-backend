@@ -7,6 +7,7 @@ import logging
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from app.services.token_service import create_token, TokenType
 
 from app.middleware.access_control import get_current_user, require_admin
 from app.models.user_models import (
@@ -68,30 +69,20 @@ async def login(
         # 2FA NOT ENABLED → FORCE SETUP
         # ==================================================
         if not user.get("is_2fa_enabled"):
-
-            # Create temporary session token
-            temp_session = await user_service.create_session(
-                user,
-                ip_address=request.client.host if request.client else None,
-                user_agent=request.headers.get("user-agent"),
-            )
-
             return {
                 "requires_2fa_setup": True,
                 "is_2fa_enabled": False,
                 "username": user["username"],
-                "temp_token": temp_session["access_token"],
-                "message": "2FA setup required"
+                "temp_token": create_token(TokenType.TWO_FA_SETUP, user["id"]),  # scoped, 15 min
+                "message": "2FA setup required",
             }
 
-        # ==================================================
-        # 2FA ENABLED → VERIFY OTP
-        # ==================================================
         return {
             "requires_2fa": True,
             "is_2fa_enabled": True,
             "username": user["username"],
-            "message": "OTP verification required"
+            "pre_2fa_token": create_token(TokenType.TWO_FA_VERIFY, user["id"]),  # scoped, 5 min
+            "message": "OTP verification required",
         }
 
     except HTTPException:

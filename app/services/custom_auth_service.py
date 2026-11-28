@@ -3,6 +3,7 @@ import secrets
 import os
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, List
+from config import settings
 
 from dotenv import load_dotenv
 from jose import JWTError, jwt
@@ -28,12 +29,11 @@ class CustomAuthService:
 
     def __init__(self):
         # Load env vars
-        self.supabase_url = os.getenv("SUPABASE_URL")
-        self.supabase_service_key = os.getenv("SUPABASE_SERVICE_KEY")
-        self.secret_key = os.getenv("JWT_SECRET_KEY")
+        self.supabase_url = settings.SUPABASE_URL
+        self.supabase_service_key = settings.SUPABASE_SERVICE_KEY
         
         # Determine if we're in mock mode (missing credentials)
-        self.mock_mode = not (self.supabase_url and self.supabase_service_key and self.secret_key)
+        self.mock_mode = not (self.supabase_url and self.supabase_service_key and settings.JWT_SECRET_KEY)
         
         self.logger = logging.getLogger("CustomAuthService")
         
@@ -140,35 +140,19 @@ class CustomAuthService:
     # ------------------------------------------------------------------
 
     def create_access_token(self, user_data: Dict[str, Any]) -> str:
-        expire = datetime.utcnow() + timedelta(
-            minutes=self.access_token_expire_minutes
-        )
-
         junction_ids = self.get_user_junctions(user_data["id"])
-
-        payload = {
-            "sub": str(user_data["id"]),
-            "username": user_data["username"],
-            "role": user_data["role"],
-            "junction_ids": junction_ids,
-            "exp": expire,
-            "type": "access",
-        }
-
-        return jwt.encode(payload, self.secret_key, algorithm=self.algorithm)
+        return create_token(
+            TokenType.ACCESS,
+            user_data["id"],
+            {
+                "username": user_data["username"],
+                "role": user_data["role"],
+                "junction_ids": junction_ids,
+            },
+        )
 
     def create_refresh_token(self, user_data: Dict[str, Any]) -> str:
-        expire = datetime.utcnow() + timedelta(
-            days=self.refresh_token_expire_days
-        )
-
-        payload = {
-            "sub": str(user_data["id"]),
-            "exp": expire,
-            "type": "refresh",
-        }
-
-        return jwt.encode(payload, self.secret_key, algorithm=self.algorithm)
+        return create_token(TokenType.REFRESH, user_data["id"])
 
     # ------------------------------------------------------------------
     # SESSION MANAGEMENT
@@ -222,40 +206,25 @@ class CustomAuthService:
     # TOKEN VERIFICATION
     # ------------------------------------------------------------------
 
-    async def verify_token(self, token: str) -> Optional[Dict[str, Any]]:
+    async def verify_token(self, token: str, expected_type: str = TokenType.ACCESS):
+        payload = decode_token(token, expected_type)   # signature + exp + aud + type
+        if not payload:
+            return None
         try:
-            payload = jwt.decode(
-                token, self.secret_key, algorithms=[self.algorithm]
-            )
-
-            user_id = payload.get("sub")
-            if not user_id:
-                return None
-
+            user_id = int(payload["sub"])
             result = (
-                self.supabase
-                .table("users")
-                .select("*")
-                .eq("id", int(user_id))
-                .eq("is_active", True)
+                self._get_supabase()      # in CustomAuthService: self.supabase
+                .table("users").select("*")
+                .eq("id", user_id).eq("is_active", True)
                 .execute()
             )
-
             if not result.data:
                 return None
-
             user = result.data[0]
             user["token_data"] = payload
             return user
-
-        except JWTError:
-            return None
-        except Exception as e:
-            await self.db_service.log_system_event(
-                message=f"Token verification error: {str(e)}",
-                log_level="ERROR",
-                component="auth",
-            )
+        except Exception:
+            self.logger.exception("Token verification error")
             return None
 
     # ------------------------------------------------------------------
@@ -266,11 +235,8 @@ class CustomAuthService:
         self, refresh_token: str
     ) -> Optional[Dict[str, Any]]:
         try:
-            payload = jwt.decode(
-                refresh_token, self.secret_key, algorithms=[self.algorithm]
-            )
-
-            if payload.get("type") != "refresh":
+            payload = decode_token(refresh_token, TokenType.REFRESH)
+            if not payload:
                 return None
 
             user_id = payload.get("sub")
