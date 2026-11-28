@@ -11,7 +11,8 @@ from fastapi import Request
 from pydantic import BaseModel, Field
 
 from app.middleware.auth_middleware import get_2fa_setup_user
-from app.services.token_service import TokenType, decode_token
+from app.services import email_otp_service
+from app.services.token_service import TokenType, create_token, decode_token
 
 # Per-process limiter (fine for the current single-worker start.sh).
 # Move to Redis (already in requirements) before scaling out.
@@ -35,6 +36,13 @@ class OTPLoginRequest(BaseModel):
 class EnableTOTPRequest(BaseModel):
     code: str = Field(..., pattern=r"^\d{6}$")
 
+class EmailOTPVerifyRequest(BaseModel):
+    email_otp_token: str
+    code: str = Field(..., pattern=r"^\d{6}$")
+
+class EmailOTPResendRequest(BaseModel):
+    email_otp_token: str
+
 
 router = APIRouter(prefix="/auth/2fa", tags=["Two Factor"])
 
@@ -47,6 +55,65 @@ def get_auth_service() -> CustomAuthService:
     if _auth_service is None:
         _auth_service = CustomAuthService()
     return _auth_service
+
+
+# =========================================================
+# EMAIL CODE (first login only, before authenticator setup)
+# =========================================================
+
+def _active_user_without_2fa(user_id: int) -> dict:
+    result = (
+        get_auth_service().supabase.table("users").select("*")
+        .eq("id", user_id).eq("is_active", True).execute()
+    )
+    if not result.data:
+        raise HTTPException(status_code=401, detail="Invalid login session")
+    user = result.data[0]
+    if user.get("is_2fa_enabled"):
+        raise HTTPException(status_code=400, detail="2FA already set up. Sign in again.")
+    return user
+
+
+@router.post("/email/verify")
+async def verify_email_code(body: EmailOTPVerifyRequest):
+    """Check the emailed code; on success hand out the token for authenticator setup."""
+    user_id = email_otp_service.user_id_from_token(body.email_otp_token)
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="Code expired. Please sign in again.")
+
+    rl_key = f"email:{user_id}"
+    _check_rate_limit(rl_key)
+    if email_otp_service.verify_code(body.email_otp_token, body.code) is None:
+        _record_failure(rl_key)
+        raise HTTPException(status_code=401, detail="Invalid code")
+    _FAILED.pop(rl_key, None)
+
+    user = _active_user_without_2fa(user_id)
+    return {
+        "requires_2fa_setup": True,
+        "is_2fa_enabled": False,
+        "username": user["username"],
+        "temp_token": create_token(TokenType.TWO_FA_SETUP, user_id),  # scoped, 15 min
+        "message": "Email verified. Set up your authenticator app.",
+    }
+
+
+@router.post("/email/resend")
+async def resend_email_code(body: EmailOTPResendRequest):
+    """Send a new code. Needs the (unexpired) token from the login response."""
+    user_id = email_otp_service.user_id_from_token(body.email_otp_token)
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
+
+    rl_key = f"email-resend:{user_id}"
+    _check_rate_limit(rl_key)
+    _record_failure(rl_key)  # counts every resend, max 5 per 5 minutes
+
+    user = _active_user_without_2fa(user_id)
+    try:
+        return await email_otp_service.start_for_user(user)
+    except email_otp_service.EmailDeliveryError as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 # =========================================================

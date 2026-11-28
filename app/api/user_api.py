@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from app.services.token_service import create_token, TokenType
 
 from app.middleware.access_control import get_current_user, require_admin
+from app.middleware.auth_middleware import get_auth_service
 from app.models.user_models import (
     AdminBulkAccessGrant,
     AdminBulkAccessRevoke,
@@ -23,7 +24,9 @@ from app.models.user_models import (
     UserResponse,
     UserUpdate,
 )
+from app.services import email_otp_service
 from app.services.user_management_service import UserManagementService
+from config import settings
 
 
 router = APIRouter(prefix="/api/v1/users", tags=["users"])
@@ -66,16 +69,24 @@ async def login(
             )
 
         # ==================================================
-        # 2FA NOT ENABLED → FORCE SETUP
+        # 2FA SWITCHED OFF (local development) → SESSION NOW
+        # ==================================================
+        if not settings.TWO_FA_ENABLED:
+            get_logger().warning("TWO_FA_ENABLED=false: user_id=%s logged in without 2FA", user["id"])
+            return await get_auth_service().create_session(
+                user,
+                ip_address=request.client.host if request.client else None,
+                user_agent=request.headers.get("user-agent"),
+            )
+
+        # ==================================================
+        # 2FA NOT SET UP YET → EMAIL CODE FIRST, THEN QR SETUP
         # ==================================================
         if not user.get("is_2fa_enabled"):
-            return {
-                "requires_2fa_setup": True,
-                "is_2fa_enabled": False,
-                "username": user["username"],
-                "temp_token": create_token(TokenType.TWO_FA_SETUP, user["id"]),  # scoped, 15 min
-                "message": "2FA setup required",
-            }
+            try:
+                return await email_otp_service.start_for_user(user)
+            except email_otp_service.EmailDeliveryError as e:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
 
         return {
             "requires_2fa": True,
