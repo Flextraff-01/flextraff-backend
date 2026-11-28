@@ -15,7 +15,9 @@ jobs:
     env:
       # Dummy values: CI never talks to the real database.
       SUPABASE_URL: https://ci-placeholder.supabase.co
-      SUPABASE_SERVICE_KEY: ci-placeholder
+      # supabase-py 2.9 rejects non-JWT keys at import, so this is a JWT-shaped
+      # fake ({"role":"service_role","iss":"ci"}) with no valid signature.
+      SUPABASE_SERVICE_KEY: eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJyb2xlIjogInNlcnZpY2Vfcm9sZSIsICJpc3MiOiAiY2kifQ.ci-signature
       JWT_SECRET_KEY: ci-only-secret-not-used-anywhere-else-0123456789
     steps:
       - uses: actions/checkout@v4
