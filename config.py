@@ -3,6 +3,9 @@ Application Configuration
 Manages environment variables and configuration settings
 """
 
+import base64
+import json
+import logging
 import os
 from typing import List, Optional
 
@@ -74,6 +77,25 @@ class Settings:
         }
         if cls.JWT_SECRET_KEY in _INSECURE_SECRETS or len(cls.JWT_SECRET_KEY) < 32:
             raise ValueError("JWT_SECRET_KEY must be set to a random value of at least 32 characters")
+
+        role = _supabase_key_role(cls.SUPABASE_SERVICE_KEY)
+        if role is not None and role != "service_role":
+            # Warn rather than crash: with RLS enabled this key cannot read or write anything
+            logging.getLogger(__name__).warning(
+                "SUPABASE_SERVICE_KEY is a '%s' key, not service_role. "
+                "Backend database access will fail once RLS is enabled.",
+                role,
+            )
+
+
+def _supabase_key_role(key: str) -> Optional[str]:
+    """Return the role claim of a legacy Supabase JWT key (no signature check), else None."""
+    try:
+        payload = key.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get("role")
+    except Exception:
+        return None  # new-style sb_secret_ keys and anything unparseable
 
 
 # Create settings instance

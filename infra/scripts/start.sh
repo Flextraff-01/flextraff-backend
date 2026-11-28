@@ -1,7 +1,7 @@
 #!/bin/bash
-# Render startup script for FlexTraff Backend
+# Startup script for FlexTraff Backend (Railway runs this via the service start command)
 
-echo "Starting FlexTraff Backend on Render..."
+echo "Starting FlexTraff Backend..."
 
 # Set default port if not provided
 export PORT=${PORT:-10000}
