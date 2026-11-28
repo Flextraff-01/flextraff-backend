@@ -12,6 +12,7 @@ from jose import JWTError, jwt
 from passlib.context import CryptContext
 from supabase import Client, create_client
 
+from app.services.token_service import TokenType, create_token, decode_token
 from config import settings
 
 
@@ -396,38 +397,38 @@ class UserManagementService:
     # AUTHENTICATION
     # =========================================================================
 
-    aasync def authenticate_user(self, username: str, password: str):
-    try:
-        result = (
-            self._get_supabase()
-            .table("users")
-            .select("*")
-            .eq("username", username)
-            .eq("is_active", True)
-            .execute()
-        )
+    async def authenticate_user(self, username: str, password: str):
+        try:
+            result = (
+                self._get_supabase()
+                .table("users")
+                .select("*")
+                .eq("username", username)
+                .eq("is_active", True)
+                .execute()
+            )
 
-        if not result.data:
-            self.logger.warning("Login failed: unknown or inactive user")
+            if not result.data:
+                self.logger.warning("Login failed: unknown or inactive user")
+                return None
+
+            user = result.data[0]
+
+            if not self.verify_password(password, user["password_hash"]):
+                self.logger.warning("Login failed: bad password user_id=%s", user["id"])
+                return None
+
+            self._get_supabase().table("users").update(
+                {"last_login": datetime.utcnow().isoformat()}
+            ).eq("id", user["id"]).execute()
+
+            self.logger.info("Password check OK user_id=%s", user["id"])
+            return user
+
+        except Exception:
+            # logger.exception prints the traceback, never the credentials
+            self.logger.exception("Authentication error")
             return None
-
-        user = result.data[0]
-
-        if not self.verify_password(password, user["password_hash"]):
-            self.logger.warning("Login failed: bad password user_id=%s", user["id"])
-            return None
-
-        self._get_supabase().table("users").update(
-            {"last_login": datetime.utcnow().isoformat()}
-        ).eq("id", user["id"]).execute()
-
-        self.logger.info("Password check OK user_id=%s", user["id"])
-        return user
-
-    except Exception:
-        # logger.exception prints the traceback, never the credentials
-        self.logger.exception("Authentication error")
-        return None
 
     # =========================================================================
     # JWT TOKEN CREATION
