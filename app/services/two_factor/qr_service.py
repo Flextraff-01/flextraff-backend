@@ -1,6 +1,7 @@
-import qrcode
-import io
 import base64
+import io
+
+import qrcode
 
 
 class QRService:

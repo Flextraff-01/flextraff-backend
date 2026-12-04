@@ -1,0 +1,17 @@
+# One lint config for CI, pre-commit and editors (T7). Replaces .flake8.
+target-version = "py312"
+line-length = 120
+extend-exclude = [".venv", "scripts/manual_api_check.py", "scripts/simple_api_check.py"]
+
+[lint]
+# pyflakes, pycodestyle errors, import order, bugbear, security (bandit rules), pyupgrade-lite
+select = ["F", "E", "W", "I", "B", "S", "UP017", "DTZ"]
+ignore = [
+    "E501",   # line length is handled by the formatter
+    "B008",   # FastAPI's Depends() in defaults is the intended pattern
+    "S101",   # assert is fine in tests
+    "S104",   # binding 0.0.0.0 inside the container is intended
+]
+
+[lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S107", "S311", "B017", "DTZ"]

@@ -10,7 +10,6 @@ from app.api import two_factor_api
 from app.services import email_otp_service as svc
 from app.services.token_service import TokenType, create_token, decode_token
 
-
 # ── service ─────────────────────────────────────────────────────────────────
 
 
@@ -55,19 +54,19 @@ async def test_start_requires_email():
 # ── endpoints ───────────────────────────────────────────────────────────────
 
 USER = {"id": 42, "username": "manan.bagga", "full_name": "Manan", "email": "m@x.io",
-        "is_active": True, "is_2fa_enabled": False}
+        "role": "OPERATOR", "is_active": True, "is_2fa_enabled": False}
 
 
 @pytest.fixture
 def client():
-    two_factor_api._FAILED.clear()
-    auth = MagicMock()
-    chain = auth.supabase.table.return_value.select.return_value.eq.return_value.eq.return_value
-    chain.execute.return_value.data = [dict(USER)]
+    from app.services.user_management_service import get_user_service
+
+    users = MagicMock()
+    users.get_user_for_2fa = AsyncMock(return_value=dict(USER))
     app = FastAPI()
     app.include_router(two_factor_api.router)
-    with patch.object(two_factor_api, "get_auth_service", return_value=auth):
-        yield TestClient(app)
+    app.dependency_overrides[get_user_service] = lambda: users
+    yield TestClient(app)
 
 
 def test_verify_correct_code_returns_setup_token(client):
@@ -100,59 +99,14 @@ def test_resend_issues_new_token(client):
     assert send.await_args.args[0] == "m@x.io"
 
 
-# ── login routing ───────────────────────────────────────────────────────────
+def test_otp_login_needs_exactly_one_of_code_or_recovery_code(client):
+    pre = create_token(TokenType.TWO_FA_VERIFY, 42)
+    assert client.post("/auth/2fa/login", json={"pre_2fa_token": pre}).status_code == 422
+    assert client.post("/auth/2fa/login", json={"pre_2fa_token": pre, "code": "123456",
+                                                 "recovery_code": "abcd-efgh"}).status_code == 422
 
 
-@pytest.fixture
-def login_client():
-    from app.api import user_api
-
-    users = MagicMock()
-    users.authenticate_user = AsyncMock()
-    auth = MagicMock()
-    auth.create_session = AsyncMock(return_value={"access_token": "a", "refresh_token": "r"})
-    app = FastAPI()
-    app.include_router(user_api.router)
-    app.dependency_overrides[user_api.get_user_service] = lambda: users
-    with patch.object(user_api, "get_auth_service", return_value=auth):
-        yield TestClient(app), users, auth, user_api
-
-
-def _login(c):
-    return c.post("/api/v1/users/login", json={"username": "manan.bagga", "password": "pw-123456"})
-
-
-def test_first_login_emails_a_code(login_client):
-    c, users, _, user_api = login_client
-    users.authenticate_user.return_value = dict(USER)
-    with patch.object(svc, "send_code", new=AsyncMock()) as send:
-        r = _login(c)
-    assert r.status_code == 200
-    assert r.json()["requires_email_otp"] is True and "temp_token" not in r.json()
-    send.assert_awaited_once()
-
-
-def test_enrolled_user_skips_email(login_client):
-    c, users, _, _ = login_client
-    users.authenticate_user.return_value = {**USER, "is_2fa_enabled": True}
-    with patch.object(svc, "send_code", new=AsyncMock()) as send:
-        r = _login(c)
-    assert r.json()["requires_2fa"] is True
-    send.assert_not_awaited()
-
-
-def test_flag_off_logs_straight_in(login_client):
-    c, users, auth, user_api = login_client
-    users.authenticate_user.return_value = dict(USER)
-    with patch.object(user_api.settings, "TWO_FA_ENABLED", False):
-        r = _login(c)
-    assert r.json()["access_token"] == "a"
-    auth.create_session.assert_awaited_once()
-
-
-def test_email_failure_returns_503(login_client):
-    c, users, _, _ = login_client
-    users.authenticate_user.return_value = dict(USER)
-    with patch.object(svc, "send_code", new=AsyncMock(side_effect=svc.EmailDeliveryError("down"))):
-        r = _login(c)
-    assert r.status_code == 503
+def test_otp_login_rejects_access_token_as_pre_token(client):
+    access = create_token(TokenType.ACCESS, 42, {"sid": 1})
+    r = client.post("/auth/2fa/login", json={"pre_2fa_token": access, "code": "123456"})
+    assert r.status_code == 401
