@@ -18,6 +18,8 @@ os.environ.update({
     "TOTP_ENCRYPTION_KEY": "ofaS3xPss0hp7gPDkjbcH3i5U1Z0edYTScyFlKqS7fo=",
     "DEVICE_API_KEYS": '{"pi-test": "device-key-123"}',
     "TWO_FA_ENABLED": "true",
+    # Empty = use the built-in default list, regardless of a developer's local .env
+    "ALLOWED_ORIGINS": "",
 })
 
 import pytest  # noqa: E402
