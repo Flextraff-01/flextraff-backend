@@ -16,6 +16,7 @@ class TokenType:
     REFRESH = "refresh"
     TWO_FA_SETUP = "2fa_setup"
     TWO_FA_VERIFY = "2fa_verify"
+    EMAIL_OTP = "email_otp"
 
 
 TOKEN_TTL = {
@@ -23,6 +24,7 @@ TOKEN_TTL = {
     TokenType.REFRESH: timedelta(days=7),
     TokenType.TWO_FA_SETUP: timedelta(minutes=15),
     TokenType.TWO_FA_VERIFY: timedelta(minutes=5),
+    TokenType.EMAIL_OTP: timedelta(minutes=settings.EMAIL_OTP_TTL_MINUTES),
 }
 
 

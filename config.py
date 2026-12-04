@@ -62,6 +62,18 @@ class Settings:
     # Logging Configuration
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 
+    # Two-factor authentication
+    # TWO_FA_ENABLED=false skips email OTP and the authenticator code entirely
+    # (password only). Meant for local development; keep it true in production.
+    TWO_FA_ENABLED: bool = os.getenv("TWO_FA_ENABLED", "true").lower() != "false"
+
+    # Email OTP (sent once, before authenticator-app setup) via Brevo's HTTP API.
+    # Railway blocks outbound SMTP on non-Pro plans, so SMTP is not an option.
+    BREVO_API_KEY: str = os.getenv("BREVO_API_KEY", "")
+    EMAIL_SENDER_ADDRESS: str = os.getenv("EMAIL_SENDER_ADDRESS", "")
+    EMAIL_SENDER_NAME: str = os.getenv("EMAIL_SENDER_NAME", "FlexTraff")
+    EMAIL_OTP_TTL_MINUTES: int = int(os.getenv("EMAIL_OTP_TTL_MINUTES", "10"))
+
     @classmethod
     def validate(cls) -> None:
         """Validate critical settings"""
@@ -77,6 +89,16 @@ class Settings:
         }
         if cls.JWT_SECRET_KEY in _INSECURE_SECRETS or len(cls.JWT_SECRET_KEY) < 32:
             raise ValueError("JWT_SECRET_KEY must be set to a random value of at least 32 characters")
+
+        log = logging.getLogger(__name__)
+        if not cls.TWO_FA_ENABLED:
+            log.warning("TWO_FA_ENABLED=false: logins skip 2FA. Never use this in production.")
+        elif not (cls.BREVO_API_KEY and cls.EMAIL_SENDER_ADDRESS):
+            log.warning(
+                "BREVO_API_KEY / EMAIL_SENDER_ADDRESS not set: first-time 2FA setup emails "
+                "cannot be sent%s.",
+                " (DEBUG is on, so codes are written to the log instead)" if cls.DEBUG else "",
+            )
 
         role = _supabase_key_role(cls.SUPABASE_SERVICE_KEY)
         if role is not None and role != "service_role":
