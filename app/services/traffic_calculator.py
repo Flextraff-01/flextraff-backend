@@ -1,368 +1,194 @@
 """
-Traffic Calculator Service - Adaptive Traffic Light Timing Algorithm
-Includes support for green and yellow light phases
+Traffic calculator: adaptive green-time allocation for a 4-approach junction.
+
+Model (C3, C4, C7)
+------------------
+1. Light-traffic threshold: an approach with <= `min_vehicles` queued vehicles
+   is "light" and gets `min_time` seconds of green. This is a vehicle count,
+   separate from `min_time` (a duration).
+2. Green cycle length:
+   * every approach light  -> short cycle, 4 x min_time (no long reds for nobody)
+   * total <= 100 vehicles -> base_cycle_time
+   * total > 100           -> base + 10 s per started block of 10 vehicles over 100
+   capped at `max_green_cycle`.
+3. Heavy approaches share what is left in proportion to their counts, in a
+   single pass, bounded to [min_time, max_time]. Time freed by a lane that hit
+   max_time is redistributed to the other heavy lanes; if every heavy lane is
+   at max_time the cycle is shortened rather than giving green to empty lanes
+   (C2).
+4. Rounding uses the largest-remainder method so the seconds always add up and
+   no single lane absorbs the rounding error (C1).
+5. Total cycle = sum(green) + 4 x yellow_time, with the junction's own yellow
+   time (C6).
+
+`fixed_lanes` pins approaches whose sensor is down to a static green time and
+allocates the rest of the cycle around them, so the published plan and the
+logged cycle time always agree (M5).
+
+The calculator is pure: no I/O, no database (C5). Callers log what they need.
 """
 
-import logging
-from typing import List, Tuple
-from datetime import datetime
+import math
+from typing import Dict, List, Optional, Sequence, Tuple
+
+NUM_LANES = 4
+ALGORITHM_VERSION = "v2.1"
 
 
 class TrafficCalculator:
-    """
-    ATCS Core Algorithm - Adaptive Traffic Light Timing Calculator
-
-    Implements intelligent traffic timing calculation algorithm that
-    dynamically adjusts green light durations based on real-time vehicle counts.
-    Now includes yellow light phase (5 seconds per lane).
-    """
-
-    # Yellow light configuration (constant)
-    YELLOW_LIGHT_TIME = 5  # Fixed 5 seconds per lane
-
-    def __init__(self, min_time: int = 15, max_time: int = 90, base_cycle_time: int = 120, db_service=None):
-        self.min_time = min_time
-        self.max_time = max_time
-        self.base_cycle_time = base_cycle_time
-        self.db_service = db_service
-        self.logger = logging.getLogger(__name__)
-
-    async def calculate_green_times(
+    def __init__(
         self,
-        lane_counts: List[int],
-        junction_id: int = None
+        min_time: int = 15,
+        max_time: int = 90,
+        base_cycle_time: int = 120,
+        yellow_time: int = 5,
+        min_vehicles: int = 15,
+        max_green_cycle: int = 180,
+        static_green_time: int = 25,
+    ):
+        if not (0 < min_time <= max_time):
+            raise ValueError("Require 0 < min_time <= max_time")
+        if yellow_time < 0:
+            raise ValueError("yellow_time must be >= 0")
+        self.min_time = int(min_time)
+        self.max_time = int(max_time)
+        # A base shorter than min_time for every lane cannot be honoured; stretch it
+        self.base_cycle_time = int(max(base_cycle_time, NUM_LANES * min_time))
+        self.yellow_time = int(yellow_time)
+        self.min_vehicles = int(min_vehicles)
+        self.max_green_cycle = int(max(max_green_cycle, self.base_cycle_time))
+        self.static_green_time = int(min(max(static_green_time, min_time), max_time))
+
+    # ── Public API ───────────────────────────────────────────────────────────
+
+    def calculate_green_times(
+        self,
+        lane_counts: Sequence[int],
+        fixed_lanes: Optional[Dict[int, int]] = None,
     ) -> Tuple[List[int], int]:
-        """
-        Calculate optimal green times for each lane based on vehicle counts
+        """Return (green_times, total_cycle_time_including_yellow)."""
+        counts = self._validate_counts(lane_counts)
+        fixed = {i: self._clamp(t) for i, t in (fixed_lanes or {}).items() if 0 <= i < NUM_LANES}
 
-        Algorithm Logic:
-        1. Count total vehicles across all 4 lanes
-        2. Calculate yellow light time: 4 lanes × 5 seconds = 20 seconds total
-        3. Determine cycle time: 120s base (for green only), +10s per 10 vehicles over 100, max 180s
-        4. For each lane: ≤15 vehicles = 15s green time, else proportional allocation
-        5. Calculate remaining time for adjustable lanes
-        6. Cap at 90s max per lane with redistribution
-        7. Round to whole seconds and balance total
-        8. Total cycle time = green times + yellow times
-
-        Args:
-            lane_counts (List[int]): Vehicle count [lane1, lane2, lane3, lane4]
-            junction_id (int, optional): Junction ID for logging
-
-        Returns:
-            Tuple[List[int], int]: (green_times_per_lane, total_cycle_time_including_yellow)
-        """
-        start_time = datetime.now()
-
-        if len(lane_counts) != 4:
-            raise ValueError("Lane counts must contain exactly 4 values")
-
-        if any(count < 0 for count in lane_counts):
-            raise ValueError("Lane counts cannot be negative")
-
-        num_lanes = 4
-        total_cars = sum(lane_counts)
-
-        # Calculate yellow light overhead (5 seconds per lane)
-        total_yellow_time = num_lanes * self.YELLOW_LIGHT_TIME
-
-        self.logger.info(
-            f"Calculating green times for lane counts: {lane_counts}, "
-            f"total vehicles: {total_cars}, yellow time overhead: {total_yellow_time}s"
+        green_cycle = self.green_cycle_length(
+            [c for i, c in enumerate(counts) if i not in fixed], len(fixed)
         )
 
-        # Step 1: Calculate base cycle time (for green phases only)
-        if total_cars <= 100:
-            green_cycle_time = self.base_cycle_time
+        alloc: Dict[int, float] = dict(fixed)
+        heavy = []
+        for i, c in enumerate(counts):
+            if i in fixed:
+                continue
+            if c <= self.min_vehicles:
+                alloc[i] = self.min_time
+            else:
+                heavy.append(i)
+
+        remaining = green_cycle - sum(alloc.values())
+        alloc.update(self._bounded_proportional(heavy, counts, remaining))
+
+        greens = self._round(alloc)
+        return greens, sum(greens) + NUM_LANES * self.yellow_time
+
+    def green_cycle_length(self, dynamic_counts: Sequence[int], n_fixed: int = 0) -> int:
+        """Green seconds for one cycle (excludes yellow)."""
+        floor = NUM_LANES * self.min_time
+        if all(c <= self.min_vehicles for c in dynamic_counts):
+            # Short cycle; static lanes still get their pinned time
+            return floor + n_fixed * (self.static_green_time - self.min_time)
+        total = sum(dynamic_counts)
+        if total <= 100:
+            cycle = self.base_cycle_time
         else:
-            increments = (total_cars - 100) // 10
-            green_cycle_time = self.base_cycle_time + increments * 10
-            green_cycle_time = min(green_cycle_time, 180)
+            cycle = self.base_cycle_time + math.ceil((total - 100) / 10) * 10
+        return max(floor, min(cycle, self.max_green_cycle))
 
-        # Step 2: Initial green time allocation
-        rem_time = green_cycle_time - self.min_time * num_lanes
-        green_times_raw = []
-        fixed_lanes = []
-        adjustable_lanes = []
+    def fallback_plan(self) -> Tuple[List[int], int]:
+        """Fixed-time plan the edge controller runs when it has no fresh plan (M4).
 
-        for idx, count in enumerate(lane_counts):
-            if count <= self.min_time:
-                green_times_raw.append(self.min_time)
-                fixed_lanes.append(idx)
-            else:
-                green_time = self.min_time + ((count - self.min_time) / total_cars) * rem_time
-                green_times_raw.append(green_time)
-                adjustable_lanes.append(idx)
-
-        # Step 3: Proportional allocation for adjustable lanes
-        fixed_sum = sum(green_times_raw[i] for i in fixed_lanes)
-        adjustable_cycle_time = green_cycle_time - fixed_sum
-        adjustable_raw_sum = sum(green_times_raw[i] for i in adjustable_lanes)
-
-        green_times = green_times_raw.copy()
-        if adjustable_raw_sum > 0:
-            for i in adjustable_lanes:
-                green_times[i] = (green_times_raw[i] / adjustable_raw_sum) * adjustable_cycle_time
-
-        # Step 4: Enforce maximum time with redistribution
-        while True:
-            excess_time = 0
-            under_max_lanes = []
-            for i in adjustable_lanes:
-                if green_times[i] > self.max_time:
-                    excess_time += green_times[i] - self.max_time
-                    green_times[i] = self.max_time
-                else:
-                    under_max_lanes.append(i)
-
-            if excess_time > 0 and under_max_lanes:
-                distribute_per_lane = excess_time / len(under_max_lanes)
-                for i in under_max_lanes:
-                    green_times[i] += distribute_per_lane
-            else:
-                break
-
-        # Step 5: Final rounding and balancing (green times only)
-        green_times_rounded = [round(t) for t in green_times]
-        diff = green_cycle_time - sum(green_times_rounded)
-        green_times_rounded[-1] += diff
-
-        # Step 6: Calculate total cycle time (green + yellow)
-        total_cycle_time = green_cycle_time + total_yellow_time
-
-        # Calculate execution time
-        execution_time = (datetime.now() - start_time).total_seconds() * 1000
-
-        self.logger.info(
-            f"Calculated green times: {green_times_rounded}, "
-            f"green cycle time: {green_cycle_time}s, "
-            f"yellow cycle time: {total_yellow_time}s, "
-            f"total cycle time: {total_cycle_time}s, "
-            f"execution time: {execution_time:.2f}ms"
-        )
-
-        return green_times_rounded, total_cycle_time
-
-    def get_yellow_times(self) -> List[int]:
+        Every approach gets `static_green_time` (default 25 s), which with 5 s
+        yellows is a 120 s cycle, instead of the old 4 x 90 s + 20 = 380 s.
         """
-        Get yellow light times for all lanes
+        greens = [self.static_green_time] * NUM_LANES
+        return greens, sum(greens) + NUM_LANES * self.yellow_time
 
-        Returns:
-            List[int]: Yellow times for each lane [5, 5, 5, 5]
-        """
-        return [self.YELLOW_LIGHT_TIME] * 4
-
-    # def get_full_cycle_breakdown(
-    #     self,
-    #     lane_counts: List[int],
-    #     junction_id: int = None
-    # ) -> dict:
-    #     """
-    #     Get detailed breakdown of traffic light cycle including green and yellow phases
-
-    #     Returns:
-    #         dict: Complete cycle breakdown with green times, yellow times, and totals
-    #     """
-    #     # Will be implemented as async
-    #     raise NotImplementedError("Use async version: get_full_cycle_breakdown_async")
-
-    async def get_full_cycle_breakdown_async(
-        self,
-        lane_counts: List[int],
-        junction_id: int = None
-    ) -> dict:
-        """
-        Get detailed breakdown of traffic light cycle including green and yellow phases
-
-        Args:
-            lane_counts (List[int]): Vehicle count per lane
-            junction_id (int, optional): Junction ID for logging
-
-        Returns:
-            dict: Complete cycle breakdown with green times, yellow times, and totals
-        """
-        green_times, total_cycle_time = await self.calculate_green_times(
-            lane_counts, junction_id
-        )
-        yellow_times = self.get_yellow_times()
-        green_cycle_time = total_cycle_time - sum(yellow_times)
-
-        return {
-            "lane_counts": lane_counts,
-            "green_times": green_times,
-            "yellow_times": yellow_times,
-            "green_cycle_time": green_cycle_time,
-            "yellow_cycle_time": sum(yellow_times),
-            "total_cycle_time": total_cycle_time,
-            "lane_phases": [
-                {
-                    "lane": i + 1,
-                    "vehicles": lane_counts[i],
-                    "green_time": green_times[i],
-                    "yellow_time": yellow_times[i],
-                    "total_lane_time": green_times[i] + yellow_times[i],
-                }
-                for i in range(4)
-            ],
-        }
-
-    def validate_calculation(
-        self,
-        lane_counts: List[int],
-        green_times: List[int],
-        cycle_time: int
-    ) -> bool:
-        """
-        Validate that calculated times meet all constraints
-
-        Args:
-            lane_counts (List[int]): Vehicle counts per lane
-            green_times (List[int]): Calculated green times per lane
-            cycle_time (int): Total cycle time (green + yellow)
-
-        Returns:
-            bool: True if all constraints are met
-        """
-        # Check bounds
-        if any(time < self.min_time or time > self.max_time for time in green_times):
+    def validate_calculation(self, lane_counts: Sequence[int], green_times: Sequence[int], cycle_time: int) -> bool:
+        if len(green_times) != NUM_LANES:
             return False
-
-        # Calculate expected green cycle time (cycle_time - yellow_time)
-        total_yellow = len(lane_counts) * self.YELLOW_LIGHT_TIME
-        green_cycle_time = cycle_time - total_yellow
-
-        # Check green times sum equals green cycle time
-        if sum(green_times) != green_cycle_time:
+        if any(t < self.min_time or t > self.max_time for t in green_times):
             return False
-
-        # Check proportionality (allow 2s rounding difference)
-        for i in range(len(lane_counts)):
-            for j in range(i + 1, len(lane_counts)):
-                if lane_counts[i] > lane_counts[j] and green_times[i] < green_times[j]:
-                    if green_times[j] - green_times[i] > 2:
-                        return False
-
+        if sum(green_times) + NUM_LANES * self.yellow_time != cycle_time:
+            return False
+        # More vehicles never means noticeably less green (1 s rounding slack)
+        for i in range(NUM_LANES):
+            for j in range(NUM_LANES):
+                if lane_counts[i] > lane_counts[j] and green_times[i] + 1 < green_times[j]:
+                    return False
         return True
 
     def get_algorithm_info(self) -> dict:
-        """
-        Get algorithm metadata and configuration
-
-        Returns:
-            dict: Algorithm information including version and parameters
-        """
         return {
-            "algorithm_version": "v2.0",
-            "algorithm_name": "Adaptive Traffic Control System (ATCS) with Yellow Lights",
+            "algorithm_version": ALGORITHM_VERSION,
+            "algorithm_name": "FlexTraff adaptive green split",
             "min_green_time": self.min_time,
             "max_green_time": self.max_time,
             "base_cycle_time": self.base_cycle_time,
-            "yellow_light_time_per_lane": self.YELLOW_LIGHT_TIME,
-            "total_yellow_time_per_cycle": 4 * self.YELLOW_LIGHT_TIME,
+            "max_green_cycle": self.max_green_cycle,
+            "light_traffic_threshold_vehicles": self.min_vehicles,
+            "yellow_light_time_per_lane": self.yellow_time,
+            "total_yellow_time_per_cycle": NUM_LANES * self.yellow_time,
+            "static_green_time": self.static_green_time,
             "description": (
-                "Calculates optimal green light timing based on vehicle counts. "
-                "Includes fixed 5-second yellow phase per lane. "
-                "Dynamically adjusts cycle time based on total vehicle count. "
-                "Ensures proportional allocation while respecting min/max constraints."
+                "Light approaches get the minimum green; heavy approaches share the rest of the "
+                "cycle in proportion to their queues, bounded to [min, max]. Short cycle when all "
+                "approaches are light; longer cycle above 100 vehicles."
             ),
         }
 
-    def get_fallback_times(self) -> Tuple[List[int], int]:
-        """
-        Get fallback/offline mode timing when internet/vehicle detection is unavailable.
-        Uses maximum cycle time with equal distribution across all lanes.
+    # ── Internals ────────────────────────────────────────────────────────────
 
-        This is used when:
-        - Raspberry Pi loses internet connection
-        - Vehicle detection system is offline
-        - Communication with backend server fails
+    def _validate_counts(self, lane_counts: Sequence[int]) -> List[int]:
+        if lane_counts is None or len(lane_counts) != NUM_LANES:
+            raise ValueError("Lane counts must contain exactly 4 values")
+        counts = []
+        for c in lane_counts:
+            if isinstance(c, bool) or not isinstance(c, (int, float)) or c < 0:
+                raise ValueError("Lane counts must be non-negative numbers")
+            counts.append(int(c))
+        return counts
 
-        Returns:
-            Tuple[List[int], int]: (green_times_per_lane, total_cycle_time_with_yellow)
-        """
-        # Each lane gets maximum green time (90s) for safe traffic flow
-        max_green_time_per_lane = self.max_time
-        green_times = [max_green_time_per_lane] * 4
+    def _clamp(self, t: float) -> int:
+        return int(min(max(t, self.min_time), self.max_time))
 
-        # Calculate total: max green time per lane × 4 lanes + yellow times
-        total_green_cycle = sum(green_times)
-        total_yellow_time = 4 * self.YELLOW_LIGHT_TIME
-        total_cycle_time = total_green_cycle + total_yellow_time
+    def _bounded_proportional(self, lanes: List[int], counts: List[int], budget: float) -> Dict[int, float]:
+        """Split `budget` over `lanes` by count, each within [min_time, max_time]."""
+        out: Dict[int, float] = {}
+        active = list(lanes)
+        while active:
+            weight = sum(counts[i] for i in active)
+            share = {i: budget * counts[i] / weight for i in active}
+            over = [i for i in active if share[i] > self.max_time]
+            under = [i for i in active if share[i] < self.min_time]
+            if not over and not under:
+                out.update(share)
+                break
+            for i in over or under:  # pin one side at a time, then re-split
+                out[i] = self.max_time if i in over else self.min_time
+                budget -= out[i]
+                active.remove(i)
+        # If every heavy lane is pinned at max, the cycle simply comes out shorter (C2)
+        return out
 
-        self.logger.warning(
-            "⚠️ FALLBACK MODE ACTIVATED: Using offline/safe timing. "
-            f"All lanes get {max_green_time_per_lane}s green + "
-            f"{self.YELLOW_LIGHT_TIME}s yellow. "
-            f"Total cycle time: {total_cycle_time}s"
-        )
-
-        return green_times, total_cycle_time
-
-    async def calculate_green_times_with_fallback(
-        self,
-        lane_counts: List[int],
-        junction_id: int = None,
-        is_offline: bool = False
-    ) -> Tuple[List[int], int, bool]:
-        """
-        Calculate green times with automatic fallback to offline mode.
-
-        This method checks for connectivity/data availability and automatically
-        switches to safe offline timing if needed.
-
-        Args:
-            lane_counts (List[int]): Vehicle count [lane1, lane2, lane3, lane4]
-            junction_id (int, optional): Junction ID for logging
-            is_offline (bool): Flag to force offline mode (for testing/simulation)
-
-        Returns:
-            Tuple[List[int], int, bool]: (green_times, cycle_time, is_using_fallback)
-                                         Third element indicates if fallback was used
-        """
-        if is_offline or lane_counts is None or len(lane_counts) == 0:
-            green_times, cycle_time = self.get_fallback_times()
-            return green_times, cycle_time, True
-
-        try:
-            # Try to calculate with actual vehicle data
-            green_times, cycle_time = await self.calculate_green_times(
-                lane_counts, junction_id
-            )
-            self.logger.info(
-                f"✅ Online mode: Calculated adaptive timing "
-                f"for {lane_counts} vehicles"
-            )
-            return green_times, cycle_time, False
-
-        except Exception as e:
-            # If calculation fails, fall back to safe offline mode
-            self.logger.error(
-                f"❌ Error calculating green times: {str(e)}. "
-                f"Switching to fallback/offline mode."
-            )
-            green_times, cycle_time = self.get_fallback_times()
-            return green_times, cycle_time, True
-
-    def get_fallback_info(self) -> dict:
-        """
-        Get information about fallback/offline mode
-
-        Returns:
-            dict: Fallback mode configuration and behavior
-        """
-        fallback_green, fallback_cycle = self.get_fallback_times()
-        return {
-            "mode": "fallback_offline",
-            "description": "Safe offline mode for when internet/detection is unavailable",
-            "trigger_conditions": [
-                "Raspberry Pi internet connection lost",
-                "Vehicle detection system offline",
-                "Communication with backend server failed",
-                "Invalid or null vehicle count data"
-            ],
-            "green_times_per_lane": fallback_green,
-            "yellow_time_per_lane": self.YELLOW_LIGHT_TIME,
-            "total_cycle_time": fallback_cycle,
-            "behavior": "Equal distribution - all lanes get maximum safe green time",
-            "safety_level": "High - ensures safe traffic flow even without real-time data"
-        }
+    def _round(self, alloc: Dict[int, float]) -> List[int]:
+        """Largest-remainder rounding that keeps the integer total and the bounds."""
+        target = round(sum(alloc.values()))
+        floors = {i: math.floor(alloc[i]) for i in range(NUM_LANES)}
+        shortfall = target - sum(floors.values())
+        order = sorted(range(NUM_LANES), key=lambda i: (alloc[i] - floors[i], alloc[i]), reverse=True)
+        for i in order:
+            if shortfall <= 0:
+                break
+            if floors[i] < self.max_time:
+                floors[i] += 1
+                shortfall -= 1
+        return [int(min(max(floors[i], self.min_time), self.max_time)) for i in range(NUM_LANES)]

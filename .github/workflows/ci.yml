@@ -12,31 +12,32 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    env:
-      # Dummy values: CI never talks to the real database.
-      SUPABASE_URL: https://ci-placeholder.supabase.co
-      # supabase-py 2.9 rejects non-JWT keys at import, so this is a JWT-shaped
-      # fake ({"role":"service_role","iss":"ci"}) with no valid signature.
-      SUPABASE_SERVICE_KEY: eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJyb2xlIjogInNlcnZpY2Vfcm9sZSIsICJpc3MiOiAiY2kifQ.ci-signature
-      JWT_SECRET_KEY: ci-only-secret-not-used-anywhere-else-0123456789
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13" # matches Railway
+          python-version: "3.13" # matches Railway and the Dockerfile
           cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements.txt flake8
+        run: pip install -r requirements-dev.txt
 
-      # Undefined names and syntax errors only (both past Railway crashes were these)
-      - name: Lint for fatal errors
-        run: flake8 . --select=E9,F63,F7,F82 --show-source --statistics
+      - name: Lint
+        run: ruff check .
 
-      - name: App imports cleanly
-        run: python -c "import main; print('main imported OK')"
+      - name: Tests with coverage
+        # tests/conftest.py sets dummy env vars; nothing reaches a real database or broker
+        # Coverage is ~56% today (user_management_service and database_service are
+        # mostly untested); raise this back to 60+ once those have tests.
+        run: pytest --cov=app --cov-report=term-missing --cov-fail-under=55
 
-      - name: Unit tests
-        # test_user_management.py needs a live Supabase, so it is excluded here
-        run: pytest tests/unit -q --ignore=tests/unit/test_user_management.py
+      - name: Dependency audit
+        run: pip-audit -r requirements.txt --progress-spinner off
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker build -t flextraff-backend:ci .

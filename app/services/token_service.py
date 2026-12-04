@@ -1,9 +1,10 @@
-"""Single source of truth for JWT creation and verification."""
+"""Single source of truth for JWT creation and verification (PyJWT, S15)."""
+
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, Dict, Optional
 
-from jose import JWTError, jwt
+import jwt
 
 from config import settings
 
@@ -17,19 +18,22 @@ class TokenType:
     TWO_FA_SETUP = "2fa_setup"
     TWO_FA_VERIFY = "2fa_verify"
     EMAIL_OTP = "email_otp"
+    WS = "ws"
 
 
-TOKEN_TTL = {
-    TokenType.ACCESS: timedelta(minutes=30),
-    TokenType.REFRESH: timedelta(days=7),
-    TokenType.TWO_FA_SETUP: timedelta(minutes=15),
-    TokenType.TWO_FA_VERIFY: timedelta(minutes=5),
-    TokenType.EMAIL_OTP: timedelta(minutes=settings.EMAIL_OTP_TTL_MINUTES),
-}
+def _ttl(token_type: str) -> timedelta:
+    return {
+        TokenType.ACCESS: timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+        TokenType.REFRESH: timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        TokenType.TWO_FA_SETUP: timedelta(minutes=15),
+        TokenType.TWO_FA_VERIFY: timedelta(minutes=5),
+        TokenType.EMAIL_OTP: timedelta(minutes=settings.EMAIL_OTP_TTL_MINUTES),
+        TokenType.WS: timedelta(minutes=1),
+    }[token_type]
 
 
 def create_token(token_type: str, user_id: int, extra_claims: Optional[Dict[str, Any]] = None) -> str:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     claims = dict(extra_claims or {})
     claims.update(  # reserved claims are set last so callers cannot override them
         {
@@ -38,7 +42,7 @@ def create_token(token_type: str, user_id: int, extra_claims: Optional[Dict[str,
             "aud": f"flextraff:{token_type}",
             "iss": ISSUER,
             "iat": now,
-            "exp": now + TOKEN_TTL[token_type],
+            "exp": now + _ttl(token_type),
             "jti": secrets.token_urlsafe(8),
         }
     )
@@ -54,9 +58,14 @@ def decode_token(token: str, expected_type: str) -> Optional[Dict[str, Any]]:
             algorithms=[ALGORITHM],
             audience=f"flextraff:{expected_type}",
             issuer=ISSUER,
+            options={"require": ["exp", "iat", "sub", "aud", "iss"]},
         )
-    except JWTError:
+    except jwt.PyJWTError:
         return None
     if payload.get("type") != expected_type:
         return None
     return payload
+
+
+def expires_in_seconds(token_type: str) -> int:
+    return int(_ttl(token_type).total_seconds())

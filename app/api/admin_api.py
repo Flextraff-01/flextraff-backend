@@ -1,20 +1,25 @@
 """
-Admin Management API Endpoints
-Handles junction management and user-junction access allocation
+Admin API: junctions, users, junction grants and the audit log.
+
+Users live under /api/v1/admin/users (A12). Every write is audited once, in the
+service layer (A6). Bodies are validated with Pydantic models (B9).
 """
 
 import logging
-from typing import List, Optional
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.middleware.access_control import require_admin
+from app import db
+from app.api.errors import service_errors
+from app.middleware.auth_middleware import require_admin
 from app.models.user_models import (
     AdminBulkAccessGrant,
     AdminBulkAccessRevoke,
-    ChangePasswordRequest,
+    AdminPasswordReset,
     JunctionAccessCreate,
-    JunctionAccessResponse,
+    JunctionCreate,
+    JunctionUpdate,
     UserCreate,
     UserDetailedResponse,
     UserJunctionsResponse,
@@ -22,349 +27,204 @@ from app.models.user_models import (
     UserResponse,
     UserUpdate,
 )
-from app.services.user_management_service import UserManagementService
-
+from app.services.database_service import get_db_service
+from app.services.user_management_service import UserManagementService, get_user_service
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 logger = logging.getLogger(__name__)
 
 
-def get_user_service():
-    return UserManagementService()
-
-
-# ============================================================================
-# JUNCTION MANAGEMENT ENDPOINTS
-# ============================================================================
+# ── Junctions ────────────────────────────────────────────────────────────────
 
 
 @router.post("/junctions", status_code=status.HTTP_201_CREATED)
 async def create_junction(
-    junction_data: dict,
+    body: JunctionCreate,
     admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+    users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    Create a new junction (admin only)
-    
-    Required fields:
-    - junction_name: str
-    - latitude: float
-    - longitude: float
-    - city: str
-    """
-
-    try:
-        # Validate required fields
-        required_fields = ["junction_name", "latitude", "longitude", "city"]
-        if not all(field in junction_data for field in required_fields):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Missing required fields: {', '.join(required_fields)}",
-            )
-
-        junction = await user_service.create_junction(
-            junction_name=junction_data.get("junction_name"),
-            latitude=junction_data.get("latitude"),
-            longitude=junction_data.get("longitude"),
-            city=junction_data.get("city"),
-            description=junction_data.get("description"),
-        )
-
-        if not junction:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Failed to create junction",
-            )
-
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="CREATE_JUNCTION",
-            resource=f"junction_{junction['id']}",
-            details={
-                "junction_name": junction_data.get("junction_name"),
-                "city": junction_data.get("city"),
-            },
-        )
-
-        return {
-            "status": "success",
-            "junction": junction,
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error creating junction: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to create junction",
-        )
+    with service_errors():
+        junction = await users.create_junction(admin, body.model_dump())
+    get_db_service().invalidate_junction_cache()
+    return {"junction": junction}
 
 
 @router.get("/junctions")
 async def list_junctions(
-    limit: int = Query(50, ge=1, le=500),
+    limit: int = Query(25, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    search: Optional[str] = Query(None, max_length=100),
+    include_inactive: bool = False,
     admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+    users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    List all junctions with pagination (admin only)
-    """
-
-    try:
-        junctions, total = await user_service.list_junctions(
-            limit=limit, offset=offset
-        )
-
-        return {
-            "junctions": junctions,
-            "total": total,
-            "page": offset // limit + 1,
-            "page_size": limit,
-        }
-
-    except Exception as e:
-        logger.error(f"Error listing junctions: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to list junctions",
-        )
+    with service_errors():
+        junctions, total = await users.list_junctions(limit, offset, search, include_inactive)
+    return {"junctions": junctions, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/junctions/{junction_id}")
 async def get_junction(
-    junction_id: int,
-    admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+    junction_id: int, admin: dict = Depends(require_admin), users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    Get junction details by ID (admin only)
-    """
-
-    try:
-        junction = await user_service.get_junction_by_id(junction_id)
-
-        if not junction:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Junction not found",
-            )
-
-        return junction
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error fetching junction: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch junction",
-        )
+    with service_errors():
+        junction = await users.get_junction(junction_id)
+    if not junction:
+        raise HTTPException(status_code=404, detail="Junction not found")
+    return {"junction": junction}
 
 
 @router.put("/junctions/{junction_id}")
 async def update_junction(
     junction_id: int,
-    junction_update: dict,
+    body: JunctionUpdate,
     admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+    users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    Update junction details (admin only)
-    """
-
-    try:
-        junction = await user_service.update_junction(
-            junction_id=junction_id,
-            junction_name=junction_update.get("junction_name"),
-            latitude=junction_update.get("latitude"),
-            longitude=junction_update.get("longitude"),
-            city=junction_update.get("city"),
-            description=junction_update.get("description"),
-            is_active=junction_update.get("is_active"),
-        )
-
-        if not junction:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Junction not found",
-            )
-
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="UPDATE_JUNCTION",
-            resource=f"junction_{junction_id}",
-            details=junction_update,
-        )
-
-        return {
-            "status": "success",
-            "junction": junction,
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error updating junction: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to update junction",
-        )
+    with service_errors():
+        junction = await users.update_junction(admin, junction_id, body.model_dump(exclude_unset=True))
+    get_db_service().invalidate_junction_cache()
+    return {"junction": junction}
 
 
 @router.delete("/junctions/{junction_id}")
-async def delete_junction(
-    junction_id: int,
-    admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+async def decommission_junction(
+    junction_id: int, admin: dict = Depends(require_admin), users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    Delete a junction (admin only)
-    """
+    """Soft delete: history is kept and the junction stops receiving plans (B12)."""
+    with service_errors():
+        await users.decommission_junction(admin, junction_id)
+    get_db_service().invalidate_junction_cache()
+    return {"message": f"Junction {junction_id} decommissioned"}
 
-    try:
-        success = await user_service.delete_junction(junction_id)
 
-        if not success:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Junction not found",
-            )
+# ── Users ────────────────────────────────────────────────────────────────────
 
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="DELETE_JUNCTION",
-            resource=f"junction_{junction_id}",
-        )
 
-        return {
-            "status": "success",
-            "message": f"Junction {junction_id} deleted successfully",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error deleting junction: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to delete junction",
+@router.post("/users", response_model=UserDetailedResponse, status_code=status.HTTP_201_CREATED)
+async def create_user(
+    body: UserCreate, admin: dict = Depends(require_admin), users: UserManagementService = Depends(get_user_service),
+) -> dict:
+    """Create a user and their junction grants in one call (F12)."""
+    with service_errors():
+        return await users.create_user_with_junctions(
+            admin, username=body.username, password=body.password, full_name=body.full_name,
+            role=body.role, email=body.email, junction_ids=body.junction_ids, access_level=body.access_level,
         )
 
 
-# ============================================================================
-# USER-JUNCTION ALLOCATION ENDPOINTS
-# ============================================================================
+@router.get("/users", response_model=UserListResponse)
+async def list_users(
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    search: Optional[str] = Query(None, max_length=100),
+    sort: str = Query("created_at", pattern="^(created_at|username|full_name|role|last_login)$"),
+    order: str = Query("desc", pattern="^(asc|desc)$"),
+    admin: dict = Depends(require_admin),
+    users: UserManagementService = Depends(get_user_service),
+) -> dict:
+    with service_errors():
+        rows, total = await users.list_users(limit, offset, search, sort, order == "desc")
+    return {"users": rows, "total": total, "page": offset // limit + 1, "page_size": limit}
 
-@router.post("/users/{user_id}/junctions/bulk")
-async def grant_bulk_junction_access(
+
+@router.get("/users/{user_id}", response_model=UserDetailedResponse)
+async def get_user(
+    user_id: int, admin: dict = Depends(require_admin), users: UserManagementService = Depends(get_user_service),
+) -> dict:
+    with service_errors():
+        user = await users.get_user(user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        user["junctions"] = await users.get_user_junction_records(user_id)
+    return user
+
+
+@router.put("/users/{user_id}", response_model=UserResponse)
+async def update_user(
     user_id: int,
-    access_data: AdminBulkAccessGrant,
+    body: UserUpdate,
     admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+    users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    Grant user access to multiple junctions (admin only)
-    """
+    with service_errors():
+        return await users.update_user(admin, user_id, body.model_dump(exclude_unset=True))
 
-    try:
-        # Verify user_id matches
-        if access_data.user_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="User ID mismatch",
-            )
 
-        results = await user_service.grant_bulk_junction_access(
-            user_id=user_id,
-            junction_ids=access_data.junction_ids,
-            access_level=access_data.access_level,
-            granted_by=admin["id"],
-        )
+@router.post("/users/{user_id}/reset-password")
+async def reset_password(
+    user_id: int,
+    body: AdminPasswordReset,
+    admin: dict = Depends(require_admin),
+    users: UserManagementService = Depends(get_user_service),
+) -> dict:
+    """Set a temporary password; the user must change it at next sign-in (S12)."""
+    with service_errors():
+        await users.admin_set_password(admin, user_id, body.new_password, body.admin_password)
+    return {"message": "Password reset. The user must choose a new one at next sign-in."}
 
-        if not results:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Failed to grant junction access",
-            )
 
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="GRANT_BULK_JUNCTION_ACCESS",
-            resource=f"user_{user_id}",
-            details={
-                "junction_ids": access_data.junction_ids,
-                "access_level": access_data.access_level,
-                "count": len(access_data.junction_ids),
-            },
-        )
+@router.post("/users/{user_id}/reset-2fa")
+async def reset_two_factor(
+    user_id: int, admin: dict = Depends(require_admin), users: UserManagementService = Depends(get_user_service),
+) -> dict:
+    """Recovery for a lost authenticator: the user re-enrols at next sign-in (S10)."""
+    if user_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="Use your recovery codes to reset your own 2FA")
+    with service_errors():
+        if not await users.get_user(user_id):
+            raise HTTPException(status_code=404, detail="User not found")
+        await users.disable_totp(user_id, actor_id=admin["id"])
+    return {"message": "2FA reset. The user will set it up again at next sign-in."}
 
-        return {
-            "status": "success",
-            "message": f"Access granted to {len(access_data.junction_ids)} junctions",
-            "granted_junctions": results,
-        }
 
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error granting bulk junction access: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to grant junction access",
-        )
+@router.post("/users/{user_id}/revoke-sessions")
+async def revoke_sessions(
+    user_id: int, admin: dict = Depends(require_admin), users: UserManagementService = Depends(get_user_service),
+) -> dict:
+    with service_errors():
+        if not await users.get_user(user_id):
+            raise HTTPException(status_code=404, detail="User not found")
+        await users.revoke_all_sessions(user_id)
+        await users.log_audit(admin["id"], "REVOKE_SESSIONS", f"user_{user_id}")
+    return {"message": "All sessions revoked"}
+
+
+# ── Junction grants ──────────────────────────────────────────────────────────
+
+
+@router.get("/users/{user_id}/junctions", response_model=UserJunctionsResponse)
+async def get_user_junction_access(
+    user_id: int, admin: dict = Depends(require_admin), users: UserManagementService = Depends(get_user_service),
+) -> dict:
+    with service_errors():
+        if not await users.get_user(user_id):
+            raise HTTPException(status_code=404, detail="User not found")
+        return {"user_id": user_id, "junctions": await users.get_user_junction_records(user_id)}
+
 
 @router.post("/users/{user_id}/junctions")
 async def grant_junction_access(
     user_id: int,
-    access_data: JunctionAccessCreate,
+    body: JunctionAccessCreate,
     admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+    users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    Grant user access to a single junction (admin only)
-    """
+    with service_errors():
+        rows = await users.grant_access(admin, user_id, [body.junction_id], body.access_level)
+    return {"granted": rows}
 
-    try:
-        access = await user_service.grant_junction_access(
-            user_id=user_id,
-            junction_id=access_data.junction_id,
-            access_level=access_data.access_level,
-            granted_by_user_id=admin["id"],
-        )
 
-        if not access:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Failed to grant junction access",
-            )
-
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="GRANT_JUNCTION_ACCESS",
-            resource=f"user_{user_id}",
-            details={
-                "junction_id": access_data.junction_id,
-                "access_level": access_data.access_level,
-            },
-        )
-
-        return {
-            "status": "success",
-            "message": f"Access granted to junction {access_data.junction_id}",
-            "access": access,
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error granting junction access: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to grant junction access",
-        )
+@router.post("/users/{user_id}/junctions/bulk")
+async def grant_bulk_junction_access(
+    user_id: int,
+    body: AdminBulkAccessGrant,
+    admin: dict = Depends(require_admin),
+    users: UserManagementService = Depends(get_user_service),
+) -> dict:
+    with service_errors():
+        rows = await users.grant_access(admin, user_id, body.junction_ids, body.access_level)
+    return {"granted": rows}
 
 
 @router.delete("/users/{user_id}/junctions/{junction_id}")
@@ -372,312 +232,51 @@ async def revoke_junction_access(
     user_id: int,
     junction_id: int,
     admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+    users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    Revoke user access to a single junction (admin only)
-    """
-
-    try:
-        success = await user_service.revoke_junction_access(user_id, junction_id, revoked_by_user_id=admin["id"],)
-
-        if not success:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User-junction access not found",
-            )
-
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="REVOKE_JUNCTION_ACCESS",
-            resource=f"user_{user_id}",
-            details={"junction_id": junction_id},
-        )
-
-        return {
-            "status": "success",
-            "message": f"Access revoked from junction {junction_id}",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error revoking junction access: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to revoke junction access",
-        )
+    with service_errors():
+        removed = await users.revoke_access(admin, user_id, [junction_id])
+    if not removed:
+        raise HTTPException(status_code=404, detail="User-junction access not found")
+    return {"revoked": removed}
 
 
 @router.post("/users/{user_id}/junctions/revoke-bulk")
 async def revoke_bulk_junction_access(
     user_id: int,
-    access_data: AdminBulkAccessRevoke,
+    body: AdminBulkAccessRevoke,
     admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
+    users: UserManagementService = Depends(get_user_service),
 ) -> dict:
-    """
-    Revoke user access to multiple junctions (admin only)
-    """
-
-    try:
-        # Verify user_id matches
-        if access_data.user_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="User ID mismatch",
-            )
-
-        results = await user_service.revoke_bulk_junction_access(
-            user_id=user_id,
-            junction_ids=access_data.junction_ids,
-        )
-
-        if not results:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Failed to revoke junction access",
-            )
-
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="REVOKE_BULK_JUNCTION_ACCESS",
-            resource=f"user_{user_id}",
-            details={
-                "junction_ids": access_data.junction_ids,
-                "count": len(access_data.junction_ids),
-            },
-        )
-
-        return {
-            "status": "success",
-            "message": f"Access revoked from {len(access_data.junction_ids)} junctions",
-            "revoked_junctions": results,
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error revoking bulk junction access: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to revoke junction access",
-        )
+    with service_errors():
+        removed = await users.revoke_access(admin, user_id, body.junction_ids)
+    return {"revoked": removed, "not_found": sorted(set(body.junction_ids) - set(removed))}
 
 
-@router.get("/users/{user_id}/junctions", response_model=UserJunctionsResponse)
-async def get_user_junction_access(
-    user_id: int,
-    admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
-) -> dict:
-    """
-    Get all junctions accessible by a user (admin only)
-    """
-
-    try:
-        junctions = await user_service.get_user_junctions_with_access_levels(user_id)
-
-        if junctions is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found",
-            )
-
-        return junctions
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error fetching user junction access: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch user junction access",
-        )
+# ── Audit log (F20) ──────────────────────────────────────────────────────────
 
 
-
-# ============================================================================
-# ADMIN: USER MANAGEMENT ENDPOINTS
-# ============================================================================
-
-
-@router.post("/", response_model=UserResponse)
-async def create_user(
-    user_data: UserCreate,
-    admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
-) -> dict:
-    """
-    Create a new user (admin only)
-    """
-
-    try:
-        user = await user_service.create_user(
-            username=user_data.username,
-            password=user_data.password,
-            full_name=user_data.full_name,
-            role=user_data.role,
-            email=user_data.email,
-        )
-
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Failed to create user",
-            )
-
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="CREATE_USER",
-            resource=f"user_{user['id']}",
-            details={"username": user_data.username, "role": user_data.role},
-        )
-
-        return user
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error creating user: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to create user",
-        )
-
-
-@router.get("/", response_model=UserListResponse)
-async def list_users(
-    limit: int = Query(10, ge=1, le=100),
+@router.get("/audit-logs")
+async def list_audit_logs(
+    user_id: Optional[int] = None,
+    junction_id: Optional[int] = None,
+    action: Optional[str] = Query(None, max_length=64, pattern=r"^[A-Z0-9_]+$"),
+    limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
 ) -> dict:
-
-    try:
-        users, total = await user_service.list_users(limit=limit, offset=offset)
-
-        return {
-            "users": users,
-            "total": total,
-            "page": offset // limit + 1,
-            "page_size": limit,
-        }
-
-    except Exception as e:
-        logger.error(f"Error listing users: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to list users",
+    def q(sb):
+        query = sb.table("user_audit_logs").select(
+            "id,user_id,junction_id,action,resource,details,ip_address,timestamp", count="exact"
         )
+        if user_id is not None:
+            query = query.eq("user_id", user_id)
+        if junction_id is not None:
+            query = query.eq("junction_id", junction_id)
+        if action:
+            query = query.eq("action", action)
+        return query.order("timestamp", desc=True).range(offset, offset + limit - 1).execute()
 
-
-@router.get("/{user_id}", response_model=UserDetailedResponse)
-async def get_user(
-    user_id: int,
-    admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
-) -> dict:
-
-    try:
-        user = await user_service.get_user_by_id(user_id)
-
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found",
-            )
-
-        junctions = await user_service.get_user_junction_access_records(user_id)
-        user["junctions"] = junctions
-
-        return user
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error fetching user: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch user",
-        )
-
-
-@router.put("/{user_id}", response_model=UserResponse)
-async def update_user(
-    user_id: int,
-    user_update: UserUpdate,
-    admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
-) -> dict:
-
-    try:
-        user = await user_service.update_user(
-            user_id=user_id,
-            full_name=user_update.full_name,
-            email=user_update.email,
-            is_active=user_update.is_active,
-            role=user_update.role,
-        )
-
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found",
-            )
-
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="UPDATE_USER",
-            resource=f"user_{user_id}",
-            details=user_update.dict(exclude_none=True),
-        )
-
-        return user
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error updating user: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to update user",
-        )
-
-
-@router.post("/{user_id}/change-password")
-async def change_password(
-    user_id: int,
-    password_data: ChangePasswordRequest,
-    admin: dict = Depends(require_admin),
-    user_service: UserManagementService = Depends(get_user_service),
-) -> dict:
-
-    try:
-        success = await user_service.change_password(
-            user_id,
-            password_data.new_password
-        )
-
-        if not success:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found",
-            )
-
-        await user_service.log_audit(
-            user_id=admin["id"],
-            action="CHANGE_PASSWORD",
-            resource=f"user_{user_id}",
-        )
-
-        return {"message": "Password changed successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error changing password: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to change password",
-        )
+    with service_errors():
+        res = await db.run(q)
+    return {"logs": res.data or [], "total": res.count or 0, "limit": limit, "offset": offset}

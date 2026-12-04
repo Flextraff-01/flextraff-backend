@@ -1,5 +1,5 @@
+
 import pyotp
-from typing import Optional
 
 
 class TOTPService:

@@ -1,196 +1,120 @@
 """
-User Management API Endpoints
-Handles authentication, user management, and junction access control
+Authentication and self-service endpoints.
+
+Login is a multi-step flow:
+  1. POST /login (password)          -> pre_2fa_token, or an emailed code on first login
+  2. POST /auth/2fa/login (TOTP)     -> session (access token + refresh cookie)
 """
 
 import logging
-from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from app.services.token_service import create_token, TokenType
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 
-from app.middleware.access_control import get_current_user, require_admin
-from app.middleware.auth_middleware import get_auth_service
-from app.models.user_models import (
-    AdminBulkAccessGrant,
-    AdminBulkAccessRevoke,
-    ChangePasswordRequest,
-    JunctionAccessCreate,
-    LoginRequest,
-    TokenRefreshRequest,
-    UserCreate,
-    UserDetailedResponse,
-    UserListResponse,
-    UserResponse,
-    UserUpdate,
-)
+from app.api.errors import service_errors
+from app.api.session_cookies import clear_session_cookie, session_response
+from app.core.ratelimit import client_ip, login_guard
+from app.middleware.auth_middleware import get_current_user
+from app.models.user_models import LoginRequest, OwnPasswordChange, UserDetailedResponse
 from app.services import email_otp_service
-from app.services.user_management_service import UserManagementService
+from app.services.token_service import TokenType, create_token, expires_in_seconds
+from app.services.user_management_service import (
+    UserManagementService,
+    get_user_service,
+    normalize_username,
+)
 from config import settings
 
-
 router = APIRouter(prefix="/api/v1/users", tags=["users"])
-
-# FIX: lazy logger to avoid NameError caused by circular imports at module load time
-def get_logger():
-    return logging.getLogger(__name__)
-
-
-def get_user_service():
-    return UserManagementService()
-
-
-# ============================================================================
-# AUTHENTICATION ENDPOINTS
-# ============================================================================
+logger = logging.getLogger(__name__)
 
 
 @router.post("/login")
 async def login(
     request: Request,
     credentials: LoginRequest,
-    user_service: UserManagementService = Depends(get_user_service)
+    users: UserManagementService = Depends(get_user_service),
 ):
-    """
-    Login with username and password
-    """
+    ip = client_ip(request) or "unknown"
+    keys = (f"user:{normalize_username(credentials.username)}", f"ip:{ip}")
+    login_guard.check(*keys)  # S11: lockout with exponential backoff
 
-    try:
-        user = await user_service.authenticate_user(
-            credentials.username,
-            credentials.password
-        )
+    with service_errors():
+        user = await users.authenticate(credentials.username, credentials.password)
+    if not user:
+        login_guard.failure(*keys)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
+    login_guard.success(*keys)
 
-        if not user:
-            get_logger().warning(f"Failed login attempt for user: {credentials.username}")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid username or password",
-            )
+    if not settings.two_fa_required():
+        logger.warning("2FA disabled: user_id=%s logged in with password only", user["id"])
+        with service_errors():
+            session = await users.create_session(user, ip, request.headers.get("user-agent"))
+        return session_response(session)
 
-        # ==================================================
-        # 2FA SWITCHED OFF (local development) → SESSION NOW
-        # ==================================================
-        if not settings.TWO_FA_ENABLED:
-            get_logger().warning("TWO_FA_ENABLED=false: user_id=%s logged in without 2FA", user["id"])
-            return await get_auth_service().create_session(
-                user,
-                ip_address=request.client.host if request.client else None,
-                user_agent=request.headers.get("user-agent"),
-            )
+    if not user.get("is_2fa_enabled"):
+        try:
+            return await email_otp_service.start_for_user(user)
+        except email_otp_service.EmailDeliveryError as e:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
 
-        # ==================================================
-        # 2FA NOT SET UP YET → EMAIL CODE FIRST, THEN QR SETUP
-        # ==================================================
-        if not user.get("is_2fa_enabled"):
-            try:
-                return await email_otp_service.start_for_user(user)
-            except email_otp_service.EmailDeliveryError as e:
-                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
-
-        return {
-            "requires_2fa": True,
-            "is_2fa_enabled": True,
-            "username": user["username"],
-            "pre_2fa_token": create_token(TokenType.TWO_FA_VERIFY, user["id"]),  # scoped, 5 min
-            "message": "OTP verification required",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        get_logger().error(f"Login error: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Login failed",
-        )
+    return {
+        "requires_2fa": True,
+        "username": user["username"],
+        "pre_2fa_token": create_token(TokenType.TWO_FA_VERIFY, user["id"]),
+        "message": "Enter the code from your authenticator app",
+    }
 
 
 @router.post("/refresh-token")
-async def refresh_token(
-    data: TokenRefreshRequest,
-    user_service: UserManagementService = Depends(get_user_service),
-) -> dict:
-    """
-    Refresh access token using refresh token
-    """
-
-    try:
-        result = await user_service.refresh_access_token(data.refresh_token)
-
-        if not result:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or expired refresh token",
-            )
-
-        return result
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        get_logger().error(f"Token refresh error: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Token refresh failed",
+async def refresh_token(request: Request, users: UserManagementService = Depends(get_user_service)):
+    """Rotate the refresh cookie and return a new access token (F5)."""
+    token = request.cookies.get(settings.REFRESH_COOKIE_NAME)
+    with service_errors():
+        session = await users.refresh_session(token) if token else None
+    if not session:
+        return clear_session_cookie(
+            JSONResponse({"detail": "Session expired. Please sign in again."}, status_code=401)
         )
+    return session_response(session)
 
 
 @router.post("/logout")
-async def logout(
-    request: Request,
-    user: dict = Depends(get_current_user),
-    user_service: UserManagementService = Depends(get_user_service),
-) -> dict:
-    """
-    Logout user and invalidate session
-    """
-
-    try:
-        session_token = request.headers.get("X-Session-Token")
-
-        if session_token:
-            await user_service.logout(session_token, user["id"])
-
-        return {"message": "Successfully logged out"}
-
-    except Exception as e:
-        get_logger().error(f"Logout error: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Logout failed",
-        )
-
-
-# ============================================================================
-# USER PROFILE ENDPOINTS
-# ============================================================================
+async def logout(user: dict = Depends(get_current_user), users: UserManagementService = Depends(get_user_service)):
+    """Revoke this session server-side (S9, F15)."""
+    with service_errors():
+        await users.logout(user)
+    return clear_session_cookie(JSONResponse({"message": "Signed out"}))
 
 
 @router.get("/me", response_model=UserDetailedResponse)
-async def get_current_user_profile(
+async def me(user: dict = Depends(get_current_user), users: UserManagementService = Depends(get_user_service)):
+    """Current user with full junction grant records (A2). Also used to validate a session on load (F3)."""
+    with service_errors():
+        profile = await users.get_user(user["id"])
+        if not profile:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        profile["junctions"] = await users.get_user_junction_records(user["id"])
+    return profile
+
+
+@router.post("/me/change-password")
+async def change_own_password(
+    body: OwnPasswordChange,
     user: dict = Depends(get_current_user),
-    user_service: UserManagementService = Depends(get_user_service),
-) -> dict:
-    """Get current user's profile with junction access info"""
+    users: UserManagementService = Depends(get_user_service),
+):
+    """Self-service password change; other sessions are signed out (S12, F21)."""
+    with service_errors():
+        await users.change_own_password(user, body.current_password, body.new_password)
+    return {"message": "Password changed. Other sessions were signed out."}
 
-    try:
-        user_data = await user_service.get_user_by_id(user["id"])
 
-        if not user_data:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found",
-            )
-
-        junctions = user_service.get_user_junctions(user["id"])
-        user_data["junctions"] = [{"junction_id": j} for j in junctions]
-
-        return user_data
-
-    except Exception as e:
-        get_logger().error(f"Error fetching user profile: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch user profile",
-        )
+@router.post("/ws-ticket")
+async def websocket_ticket(user: dict = Depends(get_current_user)):
+    """One-minute token for opening /ws/logs; keeps the access token out of WebSocket URLs (S14)."""
+    sid = user.get("token_data", {}).get("sid")
+    return {
+        "ticket": create_token(TokenType.WS, user["id"], {"sid": sid}),
+        "expires_in": expires_in_seconds(TokenType.WS),
+    }

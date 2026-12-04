@@ -1,116 +1,45 @@
-"""
-Pydantic models for user management and authentication
-"""
+"""Pydantic request/response models for users, auth, junctions and access grants."""
 
 from datetime import datetime
 from typing import List, Optional
-from pydantic import BaseModel, Field, EmailStr
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+ROLE_PATTERN = "^(ADMIN|OPERATOR|OBSERVER)$"
+ACCESS_PATTERN = "^(OPERATOR|OBSERVER)$"
 
 
-# ============================================================================
-# REQUEST/RESPONSE MODELS
-# ============================================================================
+# ── Users ────────────────────────────────────────────────────────────────────
 
 
 class UserBase(BaseModel):
-    """Base user model"""
     username: str = Field(..., min_length=3, max_length=50)
     full_name: str = Field(..., min_length=2, max_length=100)
     email: Optional[EmailStr] = None
 
+    @field_validator("email", mode="before")
+    @classmethod
+    def _blank_email(cls, v):
+        return None if isinstance(v, str) and not v.strip() else v
+
 
 class UserCreate(UserBase):
-    """Model for creating a new user (admin only)"""
-    password: str = Field(..., min_length=8)
-    role: str = Field(..., pattern="^(ADMIN|OPERATOR|OBSERVER)$")
+    """Admin creates a user, optionally with junction grants in the same call (F12)."""
+
+    password: str = Field(..., min_length=8, max_length=72)
+    role: str = Field(..., pattern=ROLE_PATTERN)
+    junction_ids: List[int] = Field(default_factory=list, max_length=500)
+    access_level: Optional[str] = Field(None, pattern=ACCESS_PATTERN)
 
 
 class UserUpdate(BaseModel):
-    """Model for updating user details"""
     full_name: Optional[str] = Field(None, min_length=2, max_length=100)
     email: Optional[EmailStr] = None
     is_active: Optional[bool] = None
-    role: Optional[str] = Field(None, pattern="^(ADMIN|OPERATOR|OBSERVER)$")
-
-
-class UserResponse(UserBase):
-    """User response model (password excluded)"""
-    id: int
-    role: str
-    is_active: bool
-    last_login: Optional[datetime]
-    created_at: datetime
-    updated_at: datetime
-
-    class Config:
-        from_attributes = True
-
-
-class UserDetailedResponse(UserResponse):
-    """User response with junction access info"""
-    junctions: List["JunctionAccessResponse"] = []
-
-    class Config:
-        from_attributes = True
-
-
-# ============================================================================
-# AUTHENTICATION MODELS
-# ============================================================================
-
-
-class LoginRequest(BaseModel):
-    """Login request model"""
-    username: str = Field(..., min_length=3)
-    password: str = Field(..., min_length=1)
-
-
-class TokenResponse(BaseModel):
-    """Token response model"""
-    access_token: str
-    refresh_token: str
-    token_type: str = "bearer"
-    expires_in: int
-    user: UserResponse
-
-
-class TokenRefreshRequest(BaseModel):
-    """Token refresh request model"""
-    refresh_token: str
-
-
-class AccessTokenResponse(BaseModel):
-    """Access token response model"""
-    access_token: str
-    token_type: str = "bearer"
-    expires_in: int
-
-
-class ChangePasswordRequest(BaseModel):
-    """Password change request (admin only)"""
-    user_id: int
-    new_password: str = Field(..., min_length=8)
-
-
-# ============================================================================
-# JUNCTION ACCESS MODELS
-# ============================================================================
-
-
-class JunctionAccessCreate(BaseModel):
-    """Model for granting user access to a junction"""
-    user_id: int
-    junction_id: int
-    access_level: str = Field(..., pattern="^(OPERATOR|OBSERVER)$")
-
-
-class JunctionAccessUpdate(BaseModel):
-    """Model for updating user access level"""
-    access_level: str = Field(..., pattern="^(OPERATOR|OBSERVER)$")
+    role: Optional[str] = Field(None, pattern=ROLE_PATTERN)
 
 
 class JunctionAccessResponse(BaseModel):
-    """User's junction access response"""
     id: int
     junction_id: int
     access_level: str
@@ -118,58 +47,104 @@ class JunctionAccessResponse(BaseModel):
     granted_by: Optional[int] = None
 
 
-class UserJunctionsResponse(BaseModel):
-    """User's accessible junctions"""
-    user_id: int
-    junctions: List[int]
-    access_levels: dict  # {junction_id: access_level}
+class UserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
 
-
-# ============================================================================
-# AUDIT LOG MODELS
-# ============================================================================
-
-
-class AuditLogCreate(BaseModel):
-    """Model for audit log entries"""
-    user_id: Optional[int] = None
-    junction_id: Optional[int] = None
-    action: str
-    resource: str
-    details: Optional[dict] = None
-    ip_address: Optional[str] = None
-
-
-class AuditLogResponse(AuditLogCreate):
-    """Audit log response model"""
     id: int
-    timestamp: datetime
-
-    class Config:
-        from_attributes = True
-
-
-# ============================================================================
-# ADMIN MODELS
-# ============================================================================
-
-
-class AdminBulkAccessGrant(BaseModel):
-    """Model for granting access to multiple junctions"""
-    user_id: int
-    junction_ids: List[int]
-    access_level: str = Field(..., pattern="^(OPERATOR|OBSERVER)$")
+    username: str
+    full_name: str
+    email: Optional[str] = None
+    role: str
+    is_active: bool
+    is_2fa_enabled: bool = False
+    must_change_password: bool = False
+    last_login: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
 
 
-class AdminBulkAccessRevoke(BaseModel):
-    """Model for revoking access to multiple junctions"""
-    user_id: int
-    junction_ids: List[int]
+class UserDetailedResponse(UserResponse):
+    junctions: List[JunctionAccessResponse] = []
 
 
 class UserListResponse(BaseModel):
-    """Paginated user list response"""
     users: List[UserResponse]
     total: int
     page: int
     page_size: int
+
+
+# ── Auth ─────────────────────────────────────────────────────────────────────
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=50)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class TokenRefreshRequest(BaseModel):
+    """Body fallback for clients that cannot use the httpOnly cookie."""
+
+    refresh_token: Optional[str] = Field(None, max_length=200)
+
+
+class AdminPasswordReset(BaseModel):
+    new_password: str = Field(..., min_length=8, max_length=72)
+    # Required when resetting another ADMIN's password (B10)
+    admin_password: Optional[str] = Field(None, max_length=128)
+
+
+class OwnPasswordChange(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=72)
+
+
+# ── Junction access ──────────────────────────────────────────────────────────
+
+
+class JunctionAccessCreate(BaseModel):
+    junction_id: int = Field(..., ge=1)
+    access_level: str = Field(..., pattern=ACCESS_PATTERN)
+
+
+class AdminBulkAccessGrant(BaseModel):
+    junction_ids: List[int] = Field(..., min_length=1, max_length=500)
+    access_level: str = Field(..., pattern=ACCESS_PATTERN)
+
+
+class AdminBulkAccessRevoke(BaseModel):
+    junction_ids: List[int] = Field(..., min_length=1, max_length=500)
+
+
+class UserJunctionsResponse(BaseModel):
+    user_id: int
+    junctions: List[JunctionAccessResponse]
+
+
+# ── Junctions (B9) ───────────────────────────────────────────────────────────
+
+
+class JunctionCreate(BaseModel):
+    junction_name: str = Field(..., min_length=2, max_length=120)
+    city: str = Field(..., min_length=1, max_length=120)
+    latitude: Optional[float] = Field(None, ge=-90, le=90)
+    longitude: Optional[float] = Field(None, ge=-180, le=180)
+    description: Optional[str] = Field(None, max_length=1000)
+
+    @field_validator("junction_name", "city")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("must not be blank")
+        return v
+
+
+class JunctionUpdate(BaseModel):
+    junction_name: Optional[str] = Field(None, min_length=2, max_length=120)
+    city: Optional[str] = Field(None, min_length=1, max_length=120)
+    latitude: Optional[float] = Field(None, ge=-90, le=90)
+    longitude: Optional[float] = Field(None, ge=-180, le=180)
+    description: Optional[str] = Field(None, max_length=1000)
+    status: Optional[str] = Field(None, pattern="^(active|maintenance|inactive)$")
+    static_green_time: Optional[int] = Field(None, ge=10, le=120)
