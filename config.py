@@ -117,10 +117,9 @@ class Settings:
     MQTT_CLIENT_ID: str = os.getenv("MQTT_CLIENT_ID") or f"flextraff-backend-{APP_ENV}-{socket.gethostname()}"
     # Per-environment namespace (M2): flextraff/production/..., flextraff/staging/...
     MQTT_TOPIC_PREFIX: str = os.getenv("MQTT_TOPIC_PREFIX", f"flextraff/{APP_ENV}").strip("/")
-    # Several backend instances share the request topic so each request is answered once (M7)
-    MQTT_SHARED_GROUP: Optional[str] = os.getenv("MQTT_SHARED_GROUP", "flextraff-backend") or None
-    # HMAC key(s) signing every plan sent to and every request received from the edge (M1, E4).
-    # MQTT_DEVICE_KEYS overrides per junction: {"1": "key-for-junction-1"}.
+    # The junction's four counts are combined in memory: run MQTT on exactly one backend instance.
+    # HMAC key(s) signing every plan sent to and every count received from the Pis.
+    # MQTT_DEVICE_KEYS overrides per Pi or per junction: {"1:2": "key-for-j1-approach-2", "3": "key-for-j3"}.
     MQTT_SIGNING_KEY: str = os.getenv("MQTT_SIGNING_KEY", "")
     MQTT_DEVICE_KEYS: Dict[str, str] = _json_dict("MQTT_DEVICE_KEYS")
     MQTT_ENABLED: bool = _bool("MQTT_ENABLED", True)

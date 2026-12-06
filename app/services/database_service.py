@@ -241,11 +241,14 @@ class DatabaseService:
     # ── Edge devices ─────────────────────────────────────────────────────────
 
     async def upsert_device_status(self, row: Dict[str, Any]) -> None:
-        await db.run(lambda sb: sb.table("edge_devices").upsert(row, on_conflict="junction_id").execute())
-
-    async def mark_device_offline(self, junction_id: int) -> None:
         await db.run(
-            lambda sb: sb.table("edge_devices").update({"online": False}).eq("junction_id", junction_id).execute()
+            lambda sb: sb.table("edge_devices").upsert(row, on_conflict="junction_id,approach").execute()
+        )
+
+    async def mark_device_offline(self, junction_id: int, approach: int) -> None:
+        await db.run(
+            lambda sb: sb.table("edge_devices").update({"online": False})
+            .eq("junction_id", junction_id).eq("approach", approach).execute()
         )
 
     async def list_devices(self, junction_ids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
@@ -253,7 +256,7 @@ class DatabaseService:
             query = sb.table("edge_devices").select("*")
             if junction_ids is not None:
                 query = query.in_("junction_id", junction_ids)
-            return query.order("junction_id").execute()
+            return query.order("junction_id").order("approach").execute()
 
         return (await db.run(q)).data or []
 

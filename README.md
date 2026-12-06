@@ -36,7 +36,8 @@ uvicorn main:app --reload --port 8001
   Supabase Auth. Set `TWO_FA_ENABLED=false` in your local `.env` to skip 2FA
   while developing; it is refused in production.
 * Local MQTT: run Mosquitto (`docker run -p 1883:1883 eclipse-mosquitto:2`),
-  set `MQTT_TLS=false`, then `python scripts/edge_simulator.py --junction 1 --key <MQTT_SIGNING_KEY>`.
+  set `MQTT_TLS=false`, then `python scripts/edge_simulator.py --junction 1 --key <MQTT_SIGNING_KEY>`
+  (it plays the four Pis of a junction, one per approach).
 
 ## Tests and lint
 
@@ -52,11 +53,14 @@ CI runs lint, tests with coverage, `pip-audit` and a Docker build on every PR.
 The `Dockerfile` runs `infra/scripts/start.sh` (uvicorn with proxy headers, one
 worker). Before deploying this version:
 
-1. Apply `database/005_schema_alignment.sql` (staging first).
+1. Apply `database/005_schema_alignment.sql` and `database/006_per_approach_pis.sql`
+   (staging first).
 2. Set the new variables from `.env.example`: `APP_ENV=production`,
    `TOTP_ENCRYPTION_KEY`, `MQTT_*` for a private TLS broker, `MQTT_SIGNING_KEY`
-   (or per-junction `MQTT_DEVICE_KEYS`), `ALLOWED_ORIGINS`.
-3. Configure the broker ACLs described in the protocol document.
+   (or per-Pi / per-junction `MQTT_DEVICE_KEYS`), `ALLOWED_ORIGINS`. Enable MQTT on
+   exactly one instance: it combines each junction's four counts in memory.
+3. Configure the broker ACLs described in `docs/protocol/MQTT_PROTOCOL.md`
+   (protocol v2: one Pi per approach). Protocol v1 controllers are not accepted.
 
 Health: `/health/live` (process up) and `/health/ready` (database, MQTT and
 background tasks). Metrics in Prometheus format at `/metrics`. Set `SENTRY_DSN`

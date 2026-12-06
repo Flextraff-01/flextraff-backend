@@ -1,19 +1,25 @@
-﻿"""
-MQTT link between the cloud backend and the junction edge controllers.
+"""
+MQTT link between the cloud backend and the junction Pis (protocol v2).
 
-Protocol v1 (see app/services/mqtt_protocol.py and docs/protocol/MQTT_PROTOCOL.md):
+One Raspberry Pi per approach (see app/services/mqtt_protocol.py and
+docs/protocol/MQTT_PROTOCOL.md):
 
-* The edge controller owns the signal phases. At every phase change it sends a
-  signed plan request with the current queue snapshot per approach.
-* The backend answers with a signed, retained plan for that junction. There is
-  no independent 30 s conductor any more, so plans are never out of step with
-  the cycle (M3, M15, B4) and a rebooted controller gets the last plan straight
-  away from the retained message (M8).
-* With a shared subscription several backend instances can run side by side and
-  each request is answered exactly once (M7).
+* When the last approach's yellow starts, every Pi of the junction sends its
+  own signed queue count for the next cycle.
+* The backend collects the junction's counts (all four, or whatever arrived
+  within COLLECT_WINDOW_SECS; a missing approach gets the static green),
+  computes the next cycle once, and sends each Pi only its own slot, signed and
+  retained, in wall-clock time.
+* A Pi without a schedule asks with next_cycle_start = null. If the junction
+  is already cycling it gets its plans for that schedule again; otherwise a new
+  cycle starts. Cycles never overlap.
 
-Robustness (B1, B2, B3)
------------------------
+Counts are combined in memory, so only one backend instance may have MQTT
+enabled. After a restart, the retained plan topics tell it which cycles are
+already scheduled.
+
+Robustness
+----------
 * Junction ids must exist and be active (allow-list), payloads are validated
   with Pydantic, counts are bounded, signatures and timestamps are checked and
   request ids de-duplicated. Rejected messages are counted and logged at most
@@ -28,7 +34,7 @@ import logging
 import time
 from collections import OrderedDict
 from datetime import UTC, datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from fastapi_mqtt import FastMQTT, MQTTConfig
 from pydantic import ValidationError
@@ -43,7 +49,13 @@ from config import settings
 
 logger = logging.getLogger(__name__)
 
-HEARTBEAT_TIMEOUT_SECS = 90      # 3 missed 30 s heartbeats before a device counts as offline (M11)
+HEARTBEAT_TIMEOUT_SECS = 90      # 3 missed 30 s heartbeats before a Pi counts as offline
+COLLECT_WINDOW_SECS = 1.5        # wait this long for the other approaches' counts of a cycle
+NEW_CYCLE_LEAD_SECS = 3.0        # a brand-new schedule starts this far ahead
+MIN_LEAD_SECS = 1.0              # never schedule a cycle closer than this to now
+MAX_LATE_SECS = 5.0              # a count for a cycle that started longer ago is rejected
+MAX_LEAD_SECS = 120.0            # ... or for one this far in the future
+LANE_NAMES = ["North", "South", "East", "West"]
 WATCHDOG_INTERVAL_SECS = 30
 MAINTENANCE_INTERVAL_SECS = 3600
 
@@ -99,8 +111,19 @@ def compute_plan(
     }
 
 
-def signing_key(junction_id: int) -> Optional[str]:
-    return settings.MQTT_DEVICE_KEYS.get(str(junction_id)) or settings.MQTT_SIGNING_KEY or None
+def signing_key(junction_id: int, approach: Optional[int] = None) -> Optional[str]:
+    """Per-Pi key ("<junction>:<approach>"), else per-junction key ("<junction>"), else the shared default."""
+    keys = settings.MQTT_DEVICE_KEYS
+    return (
+        (keys.get(f"{junction_id}:{approach}") if approach is not None else None)
+        or keys.get(str(junction_id))
+        or settings.MQTT_SIGNING_KEY
+        or None
+    )
+
+
+def _clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(high, int(value)))
 
 
 # ── Edge link ────────────────────────────────────────────────────────────────
@@ -110,12 +133,17 @@ class EdgeLink:
     def __init__(self) -> None:
         self.prefix = settings.MQTT_TOPIC_PREFIX
         self.connected = False
-        self.last_request_at: Dict[int, float] = {}
-        self.devices: Dict[int, Dict[str, Any]] = {}  # junction_id -> {last_seen, online, ...}
+        self.last_plan_at: Dict[int, float] = {}
+        self.devices: Dict[Tuple[int, int], Dict[str, Any]] = {}  # (junction, approach) -> {last_seen, online}
+        # Scheduled cycles per junction: cycle_start -> {"end": float, "plans": {approach: signed plan}}.
+        # Rebuilt from the retained plan topics after a restart.
+        self.cycles: Dict[int, Dict[float, Dict[str, Any]]] = {}
+        # Counts being collected for one cycle: (junction, cycle key) -> {"counts", "first", "task"}
+        self.pending: Dict[Tuple[int, Any], Dict[str, Any]] = {}
         self._seen_requests: "OrderedDict[str, float]" = OrderedDict()
         self._limiter = SlidingWindowLimiter(limit=30, window=60, max_keys=5000)
         self._rejections: Dict[int, float] = {}
-        self.stats = {"requests": 0, "plans": 0, "rejected": 0, "status": 0}
+        self.stats = {"counts": 0, "plans": 0, "rejected": 0, "status": 0}
 
         config = MQTTConfig(
             host=settings.MQTT_BROKER,
@@ -126,7 +154,7 @@ class EdgeLink:
             keepalive=60,
             version=4,
         )
-        # Fixed client id + persistent session so QoS 1 requests survive a restart (M8)
+        # Fixed client id + persistent session so QoS 1 counts survive a restart
         self.mqtt = FastMQTT(config=config, client_id=settings.MQTT_CLIENT_ID, clean_session=False)
         self.mqtt.on_connect()(self._on_connect)
         self.mqtt.on_disconnect()(self._on_disconnect)
@@ -138,6 +166,9 @@ class EdgeLink:
         await self.mqtt.mqtt_startup()
 
     async def stop(self) -> None:
+        for entry in list(self.pending.values()):
+            if entry.get("task"):
+                entry["task"].cancel()
         try:
             self._publish(f"{self.prefix}/backend/status", {"online": False, "ts": int(time.time())}, retain=True)
             await self.mqtt.mqtt_shutdown()
@@ -146,11 +177,12 @@ class EdgeLink:
 
     def _on_connect(self, client, flags, rc, properties) -> None:
         self.connected = True
-        request_topic = proto.topic(self.prefix, "+", "request")
-        if settings.MQTT_SHARED_GROUP:
-            request_topic = f"$share/{settings.MQTT_SHARED_GROUP}/{request_topic}"
-        client.subscribe(request_topic, qos=1)
-        client.subscribe(proto.topic(self.prefix, "+", "status"), qos=1)
+        # Counts are combined per junction in memory, so exactly one backend
+        # instance may subscribe to them (no shared subscription).
+        client.subscribe(proto.topic(self.prefix, "+", "+", "count"), qos=1)
+        client.subscribe(proto.topic(self.prefix, "+", "+", "status"), qos=1)
+        # Our own retained plans: after a restart they tell us which cycles are already scheduled
+        client.subscribe(proto.topic(self.prefix, "+", "+", "plan"), qos=1)
         self._publish(f"{self.prefix}/backend/status", {"online": True, "ts": int(time.time())}, retain=True)
         logger.info("MQTT connected to %s:%s, prefix=%s", settings.MQTT_BROKER, settings.MQTT_PORT, self.prefix)
 
@@ -167,12 +199,14 @@ class EdgeLink:
         parsed = proto.parse_topic(self.prefix, topic)
         if not parsed:
             return 0
-        junction_id, kind = parsed
+        junction_id, approach, kind = parsed
         try:
-            if kind == "request":
-                await self.handle_request(junction_id, payload)
+            if kind == "count":
+                await self.handle_count(junction_id, approach, payload)
             elif kind == "status":
-                await self.handle_status(junction_id, payload)
+                await self.handle_status(junction_id, approach, payload)
+            elif kind == "plan":
+                self.remember_plan(junction_id, approach, payload)
         except db.DatabaseUnavailable:
             logger.error("Database unavailable while handling %s for junction %s", kind, junction_id)
         except Exception:
@@ -180,7 +214,7 @@ class EdgeLink:
         return 0
 
     def _reject(self, junction_id: int, reason: str) -> None:
-        """Count and rate-limit rejection logs; never one DB write per bad message (B3)."""
+        """Count and rate-limit rejection logs; never one DB write per bad message."""
         self.stats["rejected"] += 1
         now = time.monotonic()
         if now - self._rejections.get(junction_id, 0) > 60:
@@ -196,9 +230,45 @@ class EdgeLink:
             return None
         return data if isinstance(data, dict) else None
 
-    async def handle_request(self, junction_id: int, payload: bytes) -> Optional[Dict[str, Any]]:
-        self.stats["requests"] += 1
-        if not self._limiter.hit(f"req:{junction_id}"):
+    # ── schedule bookkeeping ────────────────────────────────────────────────
+
+    def _live_cycles(self, junction_id: int, now: float) -> Dict[float, Dict[str, Any]]:
+        cycles = self.cycles.setdefault(junction_id, {})
+        for start in [s for s, c in cycles.items() if c["end"] <= now]:
+            del cycles[start]
+        return cycles
+
+    def scheduled_until(self, junction_id: int, now: float) -> float:
+        return max((c["end"] for c in self._live_cycles(junction_id, now).values()), default=0.0)
+
+    def remember_plan(self, junction_id: int, approach: int, payload: bytes) -> None:
+        """Record a retained plan we published earlier (seen again after a restart)."""
+        data = self._decode(payload) if payload else None
+        if not data or not proto.verify(data, signing_key(junction_id, approach)):
+            return
+        start, end = data.get("cycle_start"), data.get("expires_at")
+        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end <= time.time():
+            return
+        entry = self._live_cycles(junction_id, time.time()).setdefault(float(start), {"end": float(end), "plans": {}})
+        entry["plans"].setdefault(approach, data)
+
+    def _resend(self, junction_id: int, approach: int, now: float) -> bool:
+        """Send a Pi its plans for the running and upcoming cycles again. False if none exist."""
+        cycles = self._live_cycles(junction_id, now)
+        sent = False
+        for start in sorted(cycles):
+            plan = cycles[start]["plans"].get(approach)
+            if plan:
+                self._publish(proto.topic(self.prefix, junction_id, approach, "plan"), plan, retain=True)
+                sent = True
+        return sent
+
+    # ── counts ──────────────────────────────────────────────────────────────
+
+    async def handle_count(self, junction_id: int, approach: int, payload: bytes) -> Optional[str]:
+        """Validate one Pi's count and add it to its junction's next cycle. Returns the outcome."""
+        self.stats["counts"] += 1
+        if not self._limiter.hit(f"count:{junction_id}:{approach}"):
             self._reject(junction_id, "rate limit")
             return None
         data = self._decode(payload)
@@ -206,14 +276,14 @@ class EdgeLink:
             self._reject(junction_id, "malformed JSON")
             return None
         try:
-            req = proto.PlanRequest.model_validate(data)
+            req = proto.CountRequest.model_validate(data)
         except ValidationError as exc:
             self._reject(junction_id, f"invalid payload ({exc.error_count()} errors)")
             return None
-        if req.junction_id != junction_id:
-            self._reject(junction_id, "topic/payload junction mismatch")
+        if req.junction_id != junction_id or req.approach != approach:
+            self._reject(junction_id, "topic/payload junction or approach mismatch")
             return None
-        if not proto.verify(data, signing_key(junction_id)):
+        if not proto.verify(data, signing_key(junction_id, approach)):
             self._reject(junction_id, "bad signature")
             return None
         if not req.is_fresh():
@@ -227,47 +297,116 @@ class EdgeLink:
             self._seen_requests.popitem(last=False)
 
         dbs = get_db_service()
-        junction = await dbs.active_junction(junction_id)
-        if junction is None:
+        if await dbs.active_junction(junction_id) is None:
             self._reject(junction_id, "unknown or inactive junction")
             return None
 
-        manual = await dbs.get_active_manual_config(junction_id)
-        plan = compute_plan(junction, req.lane_counts, manual)
-        message = proto.build_plan(
-            junction_id=junction_id, request_id=req.request_id, mode=plan["mode"],
-            green_times=plan["green_times"], yellow_time=plan["yellow_time"],
-            fallback_green=plan["fallback_green"],
-        )
-        self._publish(proto.topic(self.prefix, junction_id, "plan"), proto.sign(message, signing_key(junction_id)),
-                      retain=True)
-        self.stats["plans"] += 1
-        self.last_request_at[junction_id] = time.time()
+        now = time.time()
+        cycles = self._live_cycles(junction_id, now)
+        if req.next_cycle_start is None:
+            # A Pi without a schedule (boot, missed plan). If the junction is already
+            # cycling, it must join that schedule, never start a parallel one.
+            if self._resend(junction_id, approach, now):
+                return "resent"
+            key: Any = "new"
+        else:
+            start = round(req.next_cycle_start, 3)
+            if start in cycles or any(c.get("key") == start for c in cycles.values()):
+                # Late or repeated count: this cycle is already planned (possibly shifted later)
+                self._resend(junction_id, approach, now)
+                return "resent"
+            if not (now - MAX_LATE_SECS <= start <= now + MAX_LEAD_SECS):
+                self._reject(junction_id, "next_cycle_start out of range")
+                return None
+            key = start
 
-        # Persist and broadcast after the plan is out, so DB latency never delays the edge
+        entry = self.pending.get((junction_id, key))
+        if entry is None:
+            entry = {"counts": {}, "first": now}
+            self.pending[(junction_id, key)] = entry
+            entry["task"] = asyncio.create_task(self._finalize_later(junction_id, key))
+        entry["counts"][approach] = req.count
+        await manager.broadcast(
+            {"type": "approach_count", "junction_id": junction_id, "approach": approach, "count": req.count,
+             "timestamp": datetime.now(UTC).isoformat()},
+            junction_id=junction_id,
+        )
+        if len(entry["counts"]) == proto.NUM_APPROACHES:
+            entry["task"].cancel()
+            await self.finalize(junction_id, key)
+            return "planned"
+        return "collecting"
+
+    async def _finalize_later(self, junction_id: int, key: Any) -> None:
+        await asyncio.sleep(COLLECT_WINDOW_SECS)
+        try:
+            await self.finalize(junction_id, key)
+        except Exception:
+            logger.exception("Could not plan the next cycle for junction %s", junction_id)
+
+    async def finalize(self, junction_id: int, key: Any) -> Optional[Dict[int, Dict[str, Any]]]:
+        """Compute the next cycle from the counts collected so far and send each Pi its slot."""
+        entry = self.pending.pop((junction_id, key), None)
+        if entry is None:
+            return None
+        lane_counts: List[Optional[int]] = [entry["counts"].get(a) for a in range(1, proto.NUM_APPROACHES + 1)]
+        dbs = get_db_service()
+        junction = await dbs.active_junction(junction_id)
+        if junction is None:
+            return None
+        manual = await dbs.get_active_manual_config(junction_id)
+        plan = compute_plan(junction, lane_counts, manual)
+
+        now = time.time()
+        # Never overlap a cycle that is already scheduled; leave time for delivery.
+        wanted = now + NEW_CYCLE_LEAD_SECS if key == "new" else key
+        start = max(wanted, self.scheduled_until(junction_id, now), now + MIN_LEAD_SECS)
+        greens = [_clamp(g, proto.MIN_GREEN, proto.MAX_GREEN) for g in plan["green_times"]]
+        yellow = _clamp(plan["yellow_time"], proto.MIN_YELLOW, proto.MAX_YELLOW)
+        if greens != list(plan["green_times"]) or yellow != plan["yellow_time"]:
+            logger.warning("Junction %s plan clamped to edge limits: %s -> %s", junction_id, plan["green_times"], greens)
+        plans = proto.build_cycle_plans(
+            junction_id=junction_id, mode=plan["mode"], green_times=greens, yellow_time=yellow,
+            cycle_start=start, now=now,
+        )
+        signed = {a: proto.sign(p, signing_key(junction_id, a)) for a, p in plans.items()}
+        for a, message in signed.items():
+            self._publish(proto.topic(self.prefix, junction_id, a, "plan"), message, retain=True)
+        first = signed[1]
+        self._live_cycles(junction_id, now)[first["cycle_start"]] = {
+            "end": first["expires_at"], "plans": signed, "key": key,
+        }
+        self.stats["plans"] += 1
+        self.last_plan_at[junction_id] = now
+
+        # Persist and broadcast after the plans are out, so DB latency never delays the Pis
+        cycle_ref = f"c{junction_id}-{int(first['cycle_start'] * 1000)}"
         cycle_id = await dbs.record_cycle(
-            junction_id=junction_id, green_times=plan["green_times"], lane_counts=req.lane_counts,
-            yellow_time=plan["yellow_time"], cycle_time=plan["cycle_time"], status=plan["status"],
+            junction_id=junction_id, green_times=greens, lane_counts=lane_counts,
+            yellow_time=yellow, cycle_time=first["cycle_time"], status=plan["status"],
             min_time=plan["min_time"], max_time=plan["max_time"],
-            algorithm_version=plan["algorithm_version"], calc_ms=plan["calc_ms"], request_id=req.request_id,
+            algorithm_version=plan["algorithm_version"], calc_ms=plan["calc_ms"], request_id=cycle_ref,
         )
         await dbs.record_lane_readings(
-            junction_id=junction_id, lane_counts=req.lane_counts, cycle_id=cycle_id, request_id=req.request_id,
+            junction_id=junction_id, lane_counts=lane_counts, cycle_id=cycle_id, request_id=cycle_ref,
         )
         now_iso = datetime.now(UTC).isoformat()
         await manager.broadcast(
-            {"type": "mqtt_car_counts", "junction_id": junction_id, "lane_counts": req.lane_counts,
+            {"type": "mqtt_car_counts", "junction_id": junction_id, "lane_counts": lane_counts,
              "timestamp": now_iso},
             junction_id=junction_id,
         )
         await manager.broadcast(
             {"type": "calculation_result", "junction_id": junction_id, "mode": plan["mode"],
-             "green_times": plan["green_times"], "cycle_time": plan["cycle_time"], "timestamp": now_iso},
+             "green_times": greens, "cycle_time": first["cycle_time"], "cycle_start": first["cycle_start"],
+             "timestamp": now_iso},
             junction_id=junction_id,
         )
-        return message
+        return signed
 
-    async def handle_status(self, junction_id: int, payload: bytes) -> None:
+    # ── status ──────────────────────────────────────────────────────────────
+
+    async def handle_status(self, junction_id: int, approach: int, payload: bytes) -> None:
         self.stats["status"] += 1
         if not payload:
             return  # retained message cleared
@@ -280,7 +419,8 @@ class EdgeLink:
         except ValidationError:
             self._reject(junction_id, "invalid status")
             return
-        if status.junction_id != junction_id or not proto.verify(data, signing_key(junction_id)):
+        if (status.junction_id, status.approach) != (junction_id, approach) or not proto.verify(
+                data, signing_key(junction_id, approach)):
             self._reject(junction_id, "bad status signature")
             return
         dbs = get_db_service()
@@ -288,45 +428,48 @@ class EdgeLink:
             self._reject(junction_id, "status for unknown junction")
             return
 
-        previous = self.devices.get(junction_id, {})
-        self.devices[junction_id] = {"last_seen": time.time(), "online": status.online}
-        readers_ok = sum(1 for r in status.readers if r.connected)
+        key = (junction_id, approach)
+        previous = self.devices.get(key, {})
+        self.devices[key] = {"last_seen": time.time(), "online": status.online, "fault": previous.get("fault")}
         await dbs.upsert_device_status({
-            "junction_id": junction_id, "device_id": status.device_id, "firmware_version": status.firmware,
-            "online": status.online, "controller_state": status.state, "readers_ok": readers_ok,
-            "lamp_fault": status.lamp_fault, "last_seen": datetime.now(UTC).isoformat(),
+            "junction_id": junction_id, "approach": approach, "device_id": status.device_id,
+            "firmware_version": status.firmware, "online": status.online, "controller_state": status.state,
+            "signal": status.signal, "reader_connected": status.reader_connected,
+            "readers_ok": int(bool(status.reader_connected)), "clock_synced": status.clock_synced,
+            "lamp_fault": status.lamp_fault, "fault": status.fault, "last_seen": datetime.now(UTC).isoformat(),
             "last_status": status.model_dump(exclude={"sig"}),
         })
 
-        # Alert only on transitions (M11 hysteresis, M14 fault classes)
+        # Alert only on transitions
+        where = f"approach {approach} ({LANE_NAMES[approach - 1]})"
         if previous.get("online") != status.online:
             level = "INFO" if status.online else "WARNING"
-            await dbs.log_event(f"Edge controller {'online' if status.online else 'OFFLINE'}",
+            await dbs.log_event(f"Pi for {where} {'online' if status.online else 'OFFLINE'}",
                                 level=level, component="edge", junction_id=junction_id)
-        if status.lamp_fault or status.conflict or status.state in {"FLASH", "ALL_RED"}:
-            if not previous.get("fault"):
-                logger.critical("Junction %s signal fault: state=%s lamp_fault=%s conflict=%s",
-                                junction_id, status.state, status.lamp_fault, status.conflict)
-                await dbs.log_event(
-                    f"SIGNAL FAULT state={status.state} lamp_fault={status.lamp_fault} conflict={status.conflict}",
-                    level="CRITICAL", component="edge", junction_id=junction_id,
-                )
-            self.devices[junction_id]["fault"] = True
-        await manager.broadcast({"type": "device_status", "junction_id": junction_id,
-                                 **status.model_dump(exclude={"sig"})}, junction_id=junction_id)
+        faulty = status.lamp_fault or status.state in {"FAULT", "CLOCK_UNSYNCED"}
+        if faulty and not previous.get("fault"):
+            logger.critical("Junction %s %s signal fault: state=%s lamp_fault=%s fault=%s",
+                            junction_id, where, status.state, status.lamp_fault, status.fault)
+            await dbs.log_event(
+                f"SIGNAL FAULT on {where}: state={status.state} lamp_fault={status.lamp_fault} fault={status.fault}",
+                level="CRITICAL", component="edge", junction_id=junction_id,
+            )
+        self.devices[key]["fault"] = faulty
+        await manager.broadcast({"type": "device_status", **status.model_dump(exclude={"sig"})},
+                                junction_id=junction_id)
 
     # ── background loops ─────────────────────────────────────────────────────
 
     async def watchdog_once(self) -> None:
         now = time.time()
         dbs = get_db_service()
-        for junction_id, dev in list(self.devices.items()):  # copy: handlers may add entries (B1)
+        for (junction_id, approach), dev in list(self.devices.items()):  # copy: handlers may add entries
             if dev.get("online") and now - dev["last_seen"] > HEARTBEAT_TIMEOUT_SECS:
                 dev["online"] = False
-                await dbs.mark_device_offline(junction_id)
+                await dbs.mark_device_offline(junction_id, approach)
                 await dbs.log_event(
-                    f"No heartbeat for {int(now - dev['last_seen'])}s; controller considered offline "
-                    "(it keeps running its local fallback plan)",
+                    f"No heartbeat for {int(now - dev['last_seen'])}s from the Pi for approach {approach}; "
+                    "considered offline (its approach holds red without a schedule)",
                     level="WARNING", component="watchdog", junction_id=junction_id,
                 )
 
@@ -337,9 +480,7 @@ class EdgeLink:
             "topic_prefix": self.prefix,
             "devices_online": sum(1 for d in self.devices.values() if d.get("online")),
             "devices_known": len(self.devices),
-            "last_plan_age_s": {
-                str(j): int(now - t) for j, t in self.last_request_at.items()
-            },
+            "last_plan_age_s": {str(j): int(now - t) for j, t in self.last_plan_at.items()},
             "stats": dict(self.stats),
         }
 
