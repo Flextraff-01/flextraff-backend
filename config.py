@@ -97,10 +97,9 @@ class Settings:
     # ── HTTP ─────────────────────────────────────────────────────────────────
     CORS_ORIGINS: List[str] = _split_csv(
         os.getenv("ALLOWED_ORIGINS"),
-        default=[
-            "https://flextraff-admin-panel.vercel.app",
-            "https://flextraff-admin-panel-black.vercel.app",
-        ],
+        # flextraff-admin-panel.vercel.app is an old copy of the panel in another
+        # Vercel account (pre-2FA, fakes logins); it must not reach the API.
+        default=["https://flextraff-admin-panel-black.vercel.app"],
     )
     # Regex for Vercel preview deployments (F30), e.g. ^https://flextraff-admin-panel-[a-z0-9-]+\.vercel\.app$
     CORS_ORIGIN_REGEX: Optional[str] = os.getenv("ALLOWED_ORIGIN_REGEX") or None

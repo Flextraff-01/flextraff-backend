@@ -181,5 +181,21 @@ def test_websocket_rejects_missing_ticket_and_bad_origin(client):
         with client.websocket_connect("/ws/logs", headers={"origin": "https://evil.example"}) as ws:
             ws.receive_text()
     with pytest.raises(WebSocketDisconnect):
-        with client.websocket_connect("/ws/logs", headers={"origin": "https://flextraff-admin-panel.vercel.app"}) as ws:
+        with client.websocket_connect("/ws/logs", headers={"origin": "https://flextraff-admin-panel-black.vercel.app"}) as ws:
             ws.receive_text()
+
+
+def test_old_panel_domain_is_not_allowed(client):
+    """The stale panel copy on flextraff-admin-panel.vercel.app must not reach the API."""
+    from config import settings
+
+    old = "https://flextraff-admin-panel.vercel.app"
+    current = "https://flextraff-admin-panel-black.vercel.app"
+    assert old not in settings.CORS_ORIGINS and current in settings.CORS_ORIGINS
+
+    def preflight(origin):
+        return client.options("/api/v1/users/login", headers={
+            "origin": origin, "access-control-request-method": "POST"})
+
+    assert preflight(old).headers.get("access-control-allow-origin") is None
+    assert preflight(current).headers.get("access-control-allow-origin") == current
