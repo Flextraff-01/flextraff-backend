@@ -1,17 +1,17 @@
 """
-FlexTraff edge <-> cloud MQTT protocol, version 1.
+FlexTraff edge <-> cloud MQTT protocol, version 2.
 
-The full spec lives in docs/protocol/MQTT_PROTOCOL.md and the Raspberry Pi
-repository carries a byte-for-byte compatible implementation of the signing
-rules below. Summary:
+One Raspberry Pi per approach (North, South, East, West = 1..4). The full spec
+is docs/protocol/MQTT_PROTOCOL.md; the Pi repository carries a byte-for-byte
+compatible implementation of the signing rules below. Summary:
 
-  {prefix}/junction/{id}/request   edge -> cloud  QoS 1, not retained
-  {prefix}/junction/{id}/plan      cloud -> edge  QoS 1, retained
-  {prefix}/junction/{id}/status    edge -> cloud  QoS 1, retained, also the edge LWT
+  {prefix}/junction/{j}/approach/{a}/count    Pi -> cloud  QoS 1, not retained
+  {prefix}/junction/{j}/approach/{a}/plan     cloud -> Pi  QoS 1, retained
+  {prefix}/junction/{j}/approach/{a}/status   Pi -> cloud  QoS 1, retained, also the Pi's LWT
 
-One controller per junction owns the signal phases (I2, M3, M13). The cloud
-only sends an advisory plan; the edge validates it and falls back to its local
-fixed-time plan when no fresh, correctly signed plan is available.
+Every Pi sends its own queue count when the last approach's yellow starts. The
+backend combines the four counts of the junction, computes the next cycle and
+sends each Pi only its own slot in it, in wall-clock time.
 
 Every message carries `sig` = hex HMAC-SHA256 over the canonical JSON of the
 message without `sig` (keys sorted, no whitespace, UTF-8).
@@ -21,38 +21,41 @@ import hashlib
 import hmac
 import json
 import time
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
-PROTOCOL_VERSION = 1
-MAX_LANE_COUNT = 500          # B3: a physical approach cannot queue more than this
-MAX_CLOCK_SKEW_SECS = 120     # requests older/newer than this are rejected (replay)
-PLAN_TTL_SECS = 300           # edge must not use a plan after expires_at
-ALL_RED_SECS = 2              # clearance between phases
+PROTOCOL_VERSION = 2
+NUM_APPROACHES = 4
+MAX_LANE_COUNT = 500          # a physical approach cannot queue more than this
+MAX_CLOCK_SKEW_SECS = 120     # counts older/newer than this are rejected (replay)
+ALL_RED_SECS = 2              # clearance between approaches
+MIN_GREEN, MAX_GREEN = 5, 180  # limits the Pi enforces; plans outside them are rejected there
+MIN_YELLOW, MAX_YELLOW = 3, 10
+KINDS = {"count", "plan", "status"}
 
 
 # ── Topics ───────────────────────────────────────────────────────────────────
 
 
-def topic(prefix: str, junction_id: Any, kind: str) -> str:
-    return f"{prefix}/junction/{junction_id}/{kind}"
+def topic(prefix: str, junction_id: Any, approach: Any, kind: str) -> str:
+    return f"{prefix}/junction/{junction_id}/approach/{approach}/{kind}"
 
 
-def parse_topic(prefix: str, value: str) -> Optional[tuple]:
-    """Return (junction_id, kind) for a topic under `prefix`, else None."""
+def parse_topic(prefix: str, value: str) -> Optional[Tuple[int, int, str]]:
+    """Return (junction_id, approach, kind) for a topic under `prefix`, else None."""
     if not value.startswith(prefix + "/"):
         return None
     parts = value[len(prefix) + 1:].split("/")
-    if len(parts) != 3 or parts[0] != "junction" or parts[2] not in {"request", "plan", "status"}:
+    if len(parts) != 5 or parts[0] != "junction" or parts[2] != "approach" or parts[4] not in KINDS:
         return None
     try:
-        junction_id = int(parts[1])
+        junction_id, approach = int(parts[1]), int(parts[3])
     except ValueError:
         return None
-    if junction_id <= 0:
+    if junction_id <= 0 or not (1 <= approach <= NUM_APPROACHES):
         return None
-    return junction_id, parts[2]
+    return junction_id, approach, parts[4]
 
 
 # ── Signing ──────────────────────────────────────────────────────────────────
@@ -80,82 +83,94 @@ def verify(message: Dict[str, Any], key: Optional[str]) -> bool:
 # ── Messages ─────────────────────────────────────────────────────────────────
 
 
-class PlanRequest(BaseModel):
-    """Edge -> cloud. Sent at every phase change so plans are just-in-time (M15).
+class CountRequest(BaseModel):
+    """Pi -> cloud: this approach's queue for the next cycle.
 
-    lane_counts[i] is the queue snapshot for approach i+1 (N, S, E, W): the
-    number of distinct tagged vehicles currently waiting on that approach while
-    it is not green (C10, M6). null means that approach's sensor is down.
+    Sent when the last approach's yellow starts (`count_at` in the plan).
+    `count` is the number of distinct tagged vehicles waiting on the approach;
+    null means the Pi's reader is down. `next_cycle_start` is the start of the
+    cycle the count is for (the end of the running cycle); null means the Pi has
+    no schedule yet and asks the backend for one.
     """
 
-    v: Literal[1]
+    v: Literal[2]
     junction_id: int = Field(..., ge=1)
+    approach: int = Field(..., ge=1, le=NUM_APPROACHES)
     device_id: str = Field(..., min_length=1, max_length=64)
     request_id: str = Field(..., min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     seq: int = Field(..., ge=0)
     ts: float
-    lane_counts: List[Optional[int]] = Field(..., min_length=4, max_length=4)
+    count: Optional[int] = Field(None, ge=0, le=MAX_LANE_COUNT)
+    next_cycle_start: Optional[float] = None
     sig: str
-
-    @field_validator("lane_counts")
-    @classmethod
-    def _bounded(cls, v: List[Optional[int]]) -> List[Optional[int]]:
-        for c in v:
-            if c is not None and not (0 <= c <= MAX_LANE_COUNT):
-                raise ValueError(f"lane count out of range 0..{MAX_LANE_COUNT}")
-        return v
 
     def is_fresh(self, now: Optional[float] = None) -> bool:
         return abs((now or time.time()) - self.ts) <= MAX_CLOCK_SKEW_SECS
 
 
-class ReaderStatus(BaseModel):
-    lane: int = Field(..., ge=1, le=4)
-    connected: bool
-
-
 class DeviceStatus(BaseModel):
-    """Edge -> cloud heartbeat, retained. The LWT is the same shape with online=false (E18)."""
+    """Pi -> cloud heartbeat, retained. The LWT is the same shape with online=false."""
 
-    v: Literal[1]
+    v: Literal[2]
     junction_id: int = Field(..., ge=1)
+    approach: int = Field(..., ge=1, le=NUM_APPROACHES)
     device_id: str = Field(..., min_length=1, max_length=64)
     online: bool
     ts: float
     firmware: Optional[str] = Field(None, max_length=32)
-    # RUNNING (adaptive plan) | FALLBACK (local fixed plan) | FLASH | ALL_RED (fault states)
-    state: Optional[Literal["STARTING", "RUNNING", "FALLBACK", "FLASH", "ALL_RED", "STOPPED"]] = None
-    readers: List[ReaderStatus] = Field(default_factory=list, max_length=4)
+    # RUNNING (inside a schedule) | NO_PLAN / CLOCK_UNSYNCED (holding red) | FAULT (latched red)
+    state: Optional[Literal["STARTING", "RUNNING", "NO_PLAN", "CLOCK_UNSYNCED", "FAULT", "STOPPED"]] = None
+    signal: Optional[Literal["RED", "YELLOW", "GREEN"]] = None
+    reader_connected: Optional[bool] = None
+    clock_synced: Optional[bool] = None
     lamp_fault: bool = False
-    conflict: bool = False
+    fault: Optional[str] = Field(None, max_length=300)
+    cycle_start: Optional[float] = None
     uptime_s: Optional[float] = None
-    sig: Optional[str] = None  # the LWT is pre-signed when the edge connects
+    sig: Optional[str] = None  # the LWT is pre-signed when the Pi connects
 
 
-def build_plan(
+def build_cycle_plans(
     *,
     junction_id: int,
-    request_id: Optional[str],
     mode: Literal["adaptive", "manual", "fallback"],
     green_times: List[int],
     yellow_time: int,
-    fallback_green: List[int],
+    cycle_start: float,
     plan_id: Optional[int] = None,
     now: Optional[float] = None,
-    ttl: int = PLAN_TTL_SECS,
-) -> Dict[str, Any]:
-    issued = int(now or time.time())
-    return {
-        "v": PROTOCOL_VERSION,
-        "junction_id": junction_id,
-        "request_id": request_id,
-        "plan_id": plan_id,
-        "mode": mode,
-        "green_times": [int(g) for g in green_times],
-        "yellow_time": int(yellow_time),
-        "all_red_time": ALL_RED_SECS,
-        "cycle_time": int(sum(green_times) + 4 * (yellow_time + ALL_RED_SECS)),
-        "issued_at": issued,
-        "expires_at": issued + ttl,
-        "fallback": {"green_times": [int(g) for g in fallback_green], "yellow_time": int(yellow_time)},
-    }
+    all_red: int = ALL_RED_SECS,
+) -> Dict[int, Dict[str, Any]]:
+    """The unsigned plan for each approach of one cycle.
+
+    Approaches run in order 1..4; each gets green, yellow, then all-red. Every Pi
+    sends its count for the following cycle when the last approach's yellow
+    starts, which leaves yellow + all-red seconds to compute and deliver the
+    next plans.
+    """
+    greens = [int(g) for g in green_times]
+    slot = int(yellow_time) + all_red
+    cycle_time = sum(greens) + NUM_APPROACHES * slot
+    count_at = sum(greens) + (NUM_APPROACHES - 1) * slot
+    issued = round(now or time.time(), 3)
+    start = round(cycle_start, 3)
+    plans = {}
+    for i, green in enumerate(greens):
+        plans[i + 1] = {
+            "v": PROTOCOL_VERSION,
+            "junction_id": junction_id,
+            "approach": i + 1,
+            "plan_id": plan_id,
+            "mode": mode,
+            "cycle_start": start,
+            "cycle_time": cycle_time,
+            "green_start": sum(greens[:i]) + i * slot,
+            "green_time": green,
+            "yellow_time": int(yellow_time),
+            "all_red_time": all_red,
+            "count_at": count_at,
+            "green_times": greens,
+            "issued_at": issued,
+            "expires_at": start + cycle_time,
+        }
+    return plans
